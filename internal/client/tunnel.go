@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,9 +104,63 @@ type Stats struct {
 	// 但还没写出或写失败」的部分。UDP 模式不经槽队列，该值恒为 0，看 TxWritten。
 	TxQueued atomic.Uint64
 	RTTNanos atomic.Int64
+
+	// kernelRTTNanos 是从控制连接的内核 TCP_INFO 读到的平滑 RTT；0 表示这个平台
+	// 或这条连接读不到，此时回退到 PING/PONG 样本的中位数。
+	kernelRTTNanos atomic.Int64
+
+	rttMu   sync.Mutex
+	rttRing [rttSamples]int64
+	rttPos  int
+	rttLen  int
 }
 
-func (s *Stats) RTT() time.Duration { return time.Duration(s.RTTNanos.Load()) }
+// rttSamples 是 RTT 的采样窗口。取中位数：链路偶发丢包触发 TCP 重传时，单次测量
+// 会多出一个 RTO（Linux 最早 200ms），5 个样本里坏掉 1-2 个不改变中位数。
+const rttSamples = 5
+
+// observeRTT 记录一次往返耗时。
+func (s *Stats) observeRTT(d time.Duration) {
+	v := int64(d)
+	s.RTTNanos.Store(v)
+	s.rttMu.Lock()
+	s.rttRing[s.rttPos] = v
+	s.rttPos = (s.rttPos + 1) % rttSamples
+	if s.rttLen < rttSamples {
+		s.rttLen++
+	}
+	s.rttMu.Unlock()
+}
+
+// setKernelRTT 记录内核提供的平滑 RTT。传 0 表示这条连接读不到，回退 PING 口径。
+func (s *Stats) setKernelRTT(d time.Duration) {
+	s.kernelRTTNanos.Store(int64(d))
+}
+
+// RTT 优先返回内核的平滑 RTT，读不到时回退到最近若干次 PING/PONG 的中位数。
+//
+// 优先内核值：它的 SRTT 由内核做指数平滑，单次重传不会把它拉高，最接近链路真实
+// 往返。回退的中位数解决的是另一件事 —— 应用层单次往返撞上 TCP 重传时要多等一个
+// RTO（200ms 起），旧实现直接覆盖并保持到下一次心跳（15 秒），面板数字比 ping 的
+// 链路延迟高出三倍，看着像隧道本身慢。
+func (s *Stats) RTT() time.Duration {
+	if v := s.kernelRTTNanos.Load(); v > 0 {
+		return time.Duration(v)
+	}
+
+	// 面板每秒都会读这个值，用栈上数组 + 泛型排序，避免每次调用都分配和走反射。
+	var vals [rttSamples]int64
+	s.rttMu.Lock()
+	n := s.rttLen
+	copy(vals[:n], s.rttRing[:n])
+	s.rttMu.Unlock()
+
+	if n == 0 {
+		return 0
+	}
+	slices.Sort(vals[:n])
+	return time.Duration(vals[n/2])
+}
 
 // Backoff 返回第 attempt 次重连前应等待的时长（attempt 从 0 开始）。
 //
@@ -1828,7 +1883,7 @@ func (s *clientSession) pumpFromTunnel(ctx context.Context) error {
 		case proto.TypePong:
 			if len(payload) == 8 {
 				sent := int64(binary.BigEndian.Uint64(payload))
-				s.stats.RTTNanos.Store(time.Now().UnixNano() - sent)
+				s.stats.observeRTT(time.Duration(time.Now().UnixNano() - sent))
 			}
 		case proto.TypeBye:
 			return fmt.Errorf("服务端断开连接: %s", string(payload))
@@ -2038,9 +2093,18 @@ func (s *clientSession) heartbeat(ctx context.Context) error {
 		binary.BigEndian.PutUint64(ts, uint64(time.Now().UnixNano()))
 		return s.write(proto.TypePing, ts)
 	}
+	// 内核 RTT 优先，读不到（老系统 / 非 Windows / 连接太新）就清零回退到 PING 口径。
+	sampleKernel := func() {
+		if rtt, ok := readKernelRTT(s.slotConn(0)); ok {
+			s.stats.setKernelRTT(rtt)
+		} else {
+			s.stats.setKernelRTT(0)
+		}
+	}
 	if err := send(); err != nil {
 		return err
 	}
+	sampleKernel()
 
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
@@ -2055,6 +2119,7 @@ func (s *clientSession) heartbeat(ctx context.Context) error {
 			if err := send(); err != nil {
 				return fmt.Errorf("发 PING: %w", err)
 			}
+			sampleKernel()
 		}
 	}
 }
