@@ -39,7 +39,9 @@ func EnableAutostart() error {
 	// schtasks 不设运行时限：Windows 默认 72 小时且允许强杀，到点进程直接被结束。
 	// 必须紧接着改成无限运行；失败就删任务，不留「有任务但还会被掐掉」的状态。
 	if err := schtask.ApplySettings(); err != nil {
-		_ = exec.Command("schtasks", "/delete", "/tn", autostartTask, "/f").Run()
+		// 走 runCommand 而不是裸 exec.Command：托盘程序没有控制台，
+		// 后者会让 schtasks 弹一个黑框出来。
+		_ = runCommand(Command{"schtasks", []string{"/delete", "/tn", autostartTask, "/f"}})
 		return fmt.Errorf("设置自启任务运行策略失败: %w", err)
 	}
 	return nil
