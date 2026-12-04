@@ -150,6 +150,14 @@ type Snapshot struct {
 	// Split 记录本次实际铺上的国内分流路由。旧快照没有它（nil），还原时只能
 	// 退回「下一跳 + metric」的形态扫描（会碰到同形态的用户路由）。
 	Split *splitOwnership `json:"split_routes,omitempty"`
+
+	// NCSIProbeArmed / NCSIProbeOrig 记录接管前 Windows 的 NCSI 主动探测状态。
+	//
+	// Armed 在 Capture 阶段就置位（不是 Apply 时）：快照先落盘再改网络，Apply 里
+	// 再写就跑在落盘之后了，崩溃自愈读到的快照会是「没改过」，于是关掉的探测永远
+	// 不会被恢复。Orig 为 nil 表示原本没有这个值（还原时删除），非 nil 是原值。
+	NCSIProbeArmed bool    `json:"ncsi_probe_armed,omitempty"`
+	NCSIProbeOrig  *uint32 `json:"ncsi_probe_orig,omitempty"`
 }
 
 // restoreSnapshots 按旧现场到当前现场恢复；任何一份失败都保留完整磁盘账本供幂等重试。
@@ -766,7 +774,7 @@ func QuarantineSnapshot(path string) {
 // 路由不生成，隧道流量被 /1 吸回隧道自己。
 func newSnapshot(gateway string, ifIndex int, serverNextHop, serverIP string,
 	ifaces []IfaceDNS, cfg NetConfig) Snapshot {
-	return Snapshot{
+	s := Snapshot{
 		DefaultGateway: gateway,
 		DefaultIfIndex: ifIndex,
 		ServerNextHop:  serverNextHop,
@@ -775,4 +783,11 @@ func newSnapshot(gateway string, ifIndex int, serverNextHop, serverIP string,
 		TunnelGateway:  cfg.Gateway,
 		ServerIP:       serverIP,
 	}
+	// 趁网络还没被改动，记下系统探测开关的原值：Apply 会关掉它，还原（含崩溃后
+	// 自愈）时要照着这个恢复。读不到就不动它，宁可不关也不留下擦不掉的痕迹。
+	if origin, ok := readNCSIProbeOrigin(); ok {
+		s.NCSIProbeArmed = true
+		s.NCSIProbeOrig = origin
+	}
+	return s
 }
