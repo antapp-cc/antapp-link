@@ -144,6 +144,9 @@ func TestControlHandshakeDataModeCompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, clientCfg := newTestServer(t, newHandshakeLimiter(2))
+			// 这组用例验证的是「客户端请求 4 条时服务端按配置批准」的握手行为，
+			// 所以显式把上限设成 4：不能依赖 Default()，它已经是单连接了。
+			s.cfg.Tunnel.MaxMembers = 4
 			if tc.enabled {
 				mux, err := newUDPMux("127.0.0.1:0", nil, discardLogger())
 				if err != nil {

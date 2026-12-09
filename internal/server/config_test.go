@@ -54,9 +54,8 @@ func TestLoadConfigRejectsMissingFile(t *testing.T) {
 	}
 }
 
-// 文档里的写法是 tunnel.max_members，必须原生生效——写在顶层会静默失效，这类坑
-// 不值得再踩一次。
-func TestLoadConfigAcceptsTunnelMaxMembers(t *testing.T) {
+// 并行连接数不再由配置决定：无论写几，加载后一律是 1（见 Config.forceSingleMember）。
+func TestLoadConfigForcesSingleMember(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.json")
 	if err := os.WriteFile(path, []byte(`{"tunnel":{"max_members":3}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -65,12 +64,13 @@ func TestLoadConfigAcceptsTunnelMaxMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Tunnel.MaxMembers != 3 {
-		t.Errorf("tunnel.max_members = %d，期望 3", cfg.Tunnel.MaxMembers)
+	if cfg.Tunnel.MaxMembers != 1 {
+		t.Errorf("tunnel.max_members = %d，期望 1（当前版本固定单连接）", cfg.Tunnel.MaxMembers)
 	}
 }
 
-// 早期版本把 max_members 写在顶层，读到要并进 tunnel 层，不能静默丢掉。
+// 早期版本把 max_members 写在顶层，读到要并进 tunnel 层，不能静默丢掉；
+// 并入后同样被压到 1。
 func TestLoadConfigMigratesTopLevelMaxMembers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.json")
 	if err := os.WriteFile(path, []byte(`{"max_members":2}`), 0o600); err != nil {
@@ -80,8 +80,11 @@ func TestLoadConfigMigratesTopLevelMaxMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Tunnel.MaxMembers != 2 {
-		t.Errorf("顶层旧写法的 max_members 没被迁移，实际 %d", cfg.Tunnel.MaxMembers)
+	if cfg.MaxMembers != 0 {
+		t.Errorf("顶层字段并入后应清空，实际 %d", cfg.MaxMembers)
+	}
+	if cfg.Tunnel.MaxMembers != 1 {
+		t.Errorf("并入后应压到 1，实际 %d", cfg.Tunnel.MaxMembers)
 	}
 }
 

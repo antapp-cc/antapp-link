@@ -213,7 +213,7 @@ func cmdInvite(stdout, stderr io.Writer, args []string) int {
 	cfgPath := fs.String("c", DefaultConfigPath, "配置文件路径")
 	outDir := fs.String("o", ".", "连接码输出目录")
 	serverAddr := fs.String("server", "", "服务端地址 host:port（默认自动探测公网 IP）")
-	membersFlag := fs.Int("members", 0, "并行连接数（默认=服务端 max_members；显式传 1 表示单连接，上限 4）")
+	membersFlag := fs.Int("members", 0, "已废弃：当前版本固定单连接，传任何值都写 1")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -301,8 +301,8 @@ func cmdInvite(stdout, stderr io.Writer, args []string) int {
 		fmt.Fprintf(stdout, "并行连接      : 1 条（单连接）\n")
 	}
 	if *membersFlag > members {
-		fmt.Fprintf(stdout, "              ↑ 请求 %d 条，受 max_members=%d 限制，实际写入 %d\n",
-			*membersFlag, cfg.Tunnel.MaxMembers, members)
+		fmt.Fprintf(stdout, "              ↑ 请求 %d 条，但当前版本固定单连接，实际写入 %d\n",
+			*membersFlag, members)
 	}
 	fmt.Fprintf(stdout, "DNS           : %s\n", strings.Join(cfg.DNS, ", "))
 	fmt.Fprintf(stdout, "转发端口      : %d-%d（只转 TCP）\n", cfg.ForwardPorts.Start, cfg.ForwardPorts.End)
@@ -366,9 +366,20 @@ func cmdRun(stdout, stderr io.Writer, args []string) int {
 		return 1
 	}
 
+	logger := newLogger(stderr)
+	// LoadConfig 只在内存里升级旧配置，这里落盘一次：配置文件才不会一直留着旧值，
+	// 下次启动也不必重复迁移。写不进去不阻断启动 —— 内存里已经是新值，照常跑。
+	if cfg.NeedsSave() {
+		if err := SaveConfig(*cfgPath, cfg); err != nil {
+			logger.Warn("配置迁移结果落盘失败（本次仍按新值生效）", "err", err)
+		} else {
+			logger.Info("配置已改写为单连接（max_members=1）")
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := Run(ctx, cfg, newLogger(stderr)); err != nil {
+	if err := Run(ctx, cfg, logger); err != nil {
 		fmt.Fprintf(stderr, "隧道退出: %v\n", err)
 		return 1
 	}

@@ -28,7 +28,13 @@ type Config struct {
 	// MaxMembers 是早期版本写在顶层的 max_members，只用于兼容读取：
 	// LoadConfig / SaveConfig 会把它并进 Tunnel.MaxMembers（文档里的位置）。
 	MaxMembers int `json:"max_members,omitempty"`
+
+	// needsSave 表示加载时改写过单连接设置，调用方应把结果落盘（不参与 JSON）。
+	needsSave bool
 }
+
+// NeedsSave 报告本次加载是否改过配置，调用方据此决定要不要 SaveConfig。
+func (c Config) NeedsSave() bool { return c.needsSave }
 
 type TunnelConfig struct {
 	Device   string `json:"device"`
@@ -37,8 +43,9 @@ type TunnelConfig struct {
 	ClientIP string `json:"client_ip"`
 	MTU      int    `json:"mtu"`
 
-	// MaxMembers 是单个逻辑会话允许的最大并行连接数（1-4，默认 1=关闭多连接）。
-	// 客户端请求的 members 会被压到这个上限以下。
+	// MaxMembers 是历史遗留的并行连接数字段。当前版本固定单连接（见
+	// Config.forceSingleMember）：这里写 1/2/3/4 都不生效，保留只是为了兼容
+	// 旧配置文件的读取与回写。
 	MaxMembers int `json:"max_members,omitempty"`
 }
 
@@ -60,7 +67,7 @@ func Default() Config {
 			ServerIP:   "10.10.0.1",
 			ClientIP:   "10.10.0.2",
 			MTU:        1400,
-			MaxMembers: 4,
+			MaxMembers: 1,
 		},
 		// 客户端的 DNS 指向隧道网关：服务端在网关上跑 dnsmasq（filter-AAAA）。
 		// 隧道只接管 IPv4，绝不能把 AAAA 发给客户端 —— 浏览器拿到 v6 地址会
@@ -80,6 +87,19 @@ func (c *Config) migrateLegacyMaxMembers() {
 	c.MaxMembers = 0
 }
 
+// forceSingleMember 把并行连接数压到 1，返回是否改动过。
+//
+// 当前版本固定单连接：多连接会把云服带宽聚合打满，按流量计费时成本明显高于收益。
+// 配置文件里写 1/2/3/4 都不作数，运行时一律是 1 —— 写回文件只是让配置和实际行为
+// 保持一致，否则用户打开配置看到 "4" 会以为多连接还生效。
+func (c *Config) forceSingleMember() bool {
+	if c.Tunnel.MaxMembers == 1 {
+		return false
+	}
+	c.Tunnel.MaxMembers = 1
+	return true
+}
+
 // LoadConfig 先铺默认值再让文件覆盖，所以配置文件只需要写想改的字段。
 func LoadConfig(path string) (Config, error) {
 	raw, err := os.ReadFile(path)
@@ -91,6 +111,11 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("解析配置 %s: %w", path, err)
 	}
 	cfg.migrateLegacyMaxMembers()
+	// 无论配置里写几条，当前版本一律跑单连接（见 forceSingleMember）。
+	if cfg.forceSingleMember() {
+		cfg.needsSave = true
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("配置 %s 不合法: %w", path, err)
 	}
@@ -100,6 +125,9 @@ func LoadConfig(path string) (Config, error) {
 // SaveConfig 把配置写回文件。
 func SaveConfig(path string, cfg Config) error {
 	cfg.migrateLegacyMaxMembers()
+	// 写出去的一律是单连接：否则外部拿到一份 MaxMembers>1 的 Config 直接存盘，
+	// 文件里就会留下和运行时不符的值。
+	cfg.forceSingleMember()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
