@@ -42,3 +42,6 @@ func Install(Options, func(string)) error   { return ErrNotWindows }
 func Uninstall(Options, func(string)) error { return ErrNotWindows }
 
 func RelaunchFromTempIfNeeded(func(string)) (bool, error) { return false, ErrNotWindows }
+
+// SyncUninstallVersion 在非 Windows 平台没有卸载项可同步。
+func SyncUninstallVersion(string) error { return nil }

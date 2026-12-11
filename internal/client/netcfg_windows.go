@@ -363,6 +363,8 @@ func (s *Snapshot) applyOnce(cfg NetConfig) error {
 		return err
 	}
 
+	// NCSI 探测目标不在这里改：Apply 跑在隧道建立之前，隧道网关此刻不可达，
+	// 在这里探测必然失败。等隧道握手成功后再改（见 App.applyNCSIProbe）。
 	var def adapterInfo
 	haveDef := false
 	if len(s.Interfaces) > 0 {
@@ -430,16 +432,7 @@ func (s *Snapshot) applyOnce(cfg NetConfig) error {
 		logf("NRPT 未能生效，DNS 已回退到隧道网关 %v（Pi 域名可解析，所有解析变慢）", fallback)
 	}
 
-	// 4) 关掉 Windows 自带的 Internet 主动探测。它的探测目标是国外 CDN，走隧道
-	//    丢包时拿不到应答，任务栏会挂「无 Internet」小地球（详见 disableNCSIProbe）。
-	//    原值已在 Capture 时记进快照，还原时照着它恢复。
-	if s.NCSIProbeArmed {
-		if err := disableNCSIProbe(); err != nil {
-			logf("关闭系统 Internet 探测失败（任务栏可能显示小地球）: %v", err)
-		}
-	}
-
-	// 5) 智能分流：国内网段走原网关直连，其余才进隧道。
+	// 4) 智能分流：国内网段走原网关直连，其余才进隧道。
 	//    好处是服务端出口出问题时国内网络照常可用，不会「连上就没有网」。
 	gwAddr, gwErr := netip.ParseAddr(s.DefaultGateway)
 	if gwErr == nil && haveDef {
@@ -556,12 +549,6 @@ func restoreSnapshot(s Snapshot, cfg NetConfig) error {
 	// NRPT 最先撤：规则指向隧道网关，万一隧道已拆，留着它会让 Pi 域名解析死掉。
 	fail(nrptRemove())
 
-	// 还原 NCSI 主动探测开关：接管期间关掉它是为了任务栏图标不误报，断开后
-	// 必须按 Capture 记下的原值恢复（原本没设过的就删除该值，等价默认开启）。
-	if s.NCSIProbeArmed {
-		fail(restoreNCSIProbe(s.NCSIProbeOrig))
-	}
-
 	// DNS 还原：原值来自快照。自动来源/来源未知的清空即可回到 DHCP 自动获取
 	// —— FlushDNS 是「清空静态设置」，不会塞编造地址。
 	errs = append(errs, restoreIfacesDNS(s.Interfaces)...)
@@ -677,6 +664,17 @@ func restoreSnapshot(s Snapshot, cfg NetConfig) error {
 	// 进程内账本已由 restoreSplitRoutes 按清理结果维护：没清干净的那份留着等
 	// 下一次还原重试，这里不能再无条件清空。
 	flushResolverCache()
+
+	// 探测目标最后还原：此时 DNS 与路由已经回到物理网卡，NCSI 立刻发起的新一轮
+	// 探测能直接成功；反过来（先还原探测再还 DNS）会探测到已拆掉的隧道网关。
+	if s.NCSIProbeHostArmed {
+		fail(restoreNCSIProbeHost(s.NCSIProbeHostOrig))
+	}
+	// 旧快照里可能记着「接管期间关掉主动探测」，同样在最后还原。
+	if s.NCSIProbeArmed {
+		fail(restoreNCSIProbe(s.NCSIProbeOrig))
+	}
+
 	if len(errs) > 0 {
 		joined := errors.Join(errs...)
 		// 报数不报「成功」：调用方看到 error 会保留 state.json，下次断开/启动重试。

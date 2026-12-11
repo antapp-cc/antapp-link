@@ -746,6 +746,12 @@ func (a *App) watchHealth(ctx context.Context) {
 	case <-time.After(1500 * time.Millisecond):
 	}
 
+	// 隧道通了，才动系统探测目标：Apply 阶段网关还不可达，那时候探测必然失败。
+	// 放在自检之前，任务栏图标能早一轮恢复。
+	if ctx.Err() == nil {
+		a.applyNCSIProbe(ctx)
+	}
+
 	// 自检失败要重试：链路抖一下不该直接拆掉一条本来能用的隧道。
 	// 但整个自检要有总预算 —— 等握手 30s + 3 轮 × (2 DNS × 2 域名 × 12s) 最坏能拖到
 	// 两分多钟，用户点完连接等两分钟才看到失败是不可接受的。
@@ -781,6 +787,49 @@ func (a *App) watchHealth(ctx context.Context) {
 
 	if derr := a.Disconnect(); derr != nil {
 		a.log.Error("自检失败后还原网络也失败，状态文件已保留，下次启动会重试", "err", derr)
+	}
+}
+
+// applyNCSIProbe 把 Windows 的 Internet 探测目标指到隧道网关上的自建探针。
+//
+// 为什么不在 Apply 里做：Apply 跑在隧道建立之前，那时网关地址没人应答，探测
+// 必然失败，只会白等一个超时。必须等隧道握手成功、路由落定之后再改。
+//
+// 探针不可用（旧服务端没有它、80 被占用）就退回旧做法：关掉主动探测。那让
+// 状态不可知，但比让探测反复打跨境节点失败、任务栏一直挂小地球要好。
+//
+// 拿 netTxnMu 是为了和断开还原串行：否则用户点断开的瞬间这里可能刚写进去，
+// 还原已经跑完，注册表就停在了一个指向已拆隧道的值上 —— 而断开成功会删掉
+// state.json，那份原值就再也找不回来了。
+//
+// 拿锁后再看一次 ctx：断开流程是「先 cancel、再拿锁还原」，所以这里只要能拿到
+// 锁且 ctx 已取消，就说明还原已经做过了，不能再写。
+func (a *App) applyNCSIProbe(ctx context.Context) {
+	a.mu.Lock()
+	snap, cfg := a.snapshot, a.cfg
+	a.mu.Unlock()
+
+	target, ok := ncsiProbeTarget(cfg.Gateway)
+	if !ok || !snap.NCSIProbeHostArmed {
+		return
+	}
+
+	netTxnMu.Lock()
+	defer netTxnMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+
+	if !ncsiProbeReachable(cfg.Gateway) {
+		if snap.NCSIProbeArmed {
+			if err := disableNCSIProbe(); err != nil {
+				a.log.Warn("关闭系统 Internet 探测失败（任务栏可能显示小地球）", "err", err)
+			}
+		}
+		return
+	}
+	if err := setNCSIProbeHost(target); err != nil {
+		a.log.Warn("设置系统 Internet 探测目标失败（任务栏可能显示小地球）", "err", err)
 	}
 }
 
@@ -834,7 +883,7 @@ func rebuildTunnel(disconnect, connect func() error) error {
 //
 // watchHealth 只在连接建立时跑一次。之后如果系统路由/DNS 被外力改掉，或者数据面
 // 悄悄失效（成员槽半死、服务端转发卡住），面板会一直显示已连接，等到用户发现
-// 「用着用着没网」时，日志里没有任何对应的一刻，只能靠 12 小时定期重建兜着。
+// 「用着用着没网」时，日志里没有任何对应的一刻，只能靠定期重建兜着。
 //
 // 这里每 10 分钟做一次真实的端到端探测（隧道内 TCP + 隧道 DNS + 经隧道出口的
 // 公网 HTTP），失败写进日志；连续 3 次失败才主动重建，避免链路抖动被当成故障。

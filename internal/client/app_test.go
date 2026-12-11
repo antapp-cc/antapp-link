@@ -130,7 +130,7 @@ func healthTestApp(t *testing.T) *App {
 	return NewApp(testInvite(t), t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-// 连续失败达到阈值必须触发一次重建：否则「显示已连接但没网」只能等 12 小时兜底。
+// 连续失败达到阈值必须触发一次重建：否则「显示已连接但没网」只能等定时重建兜底。
 func TestWatchHealthLoopRebuildsAfterConsecutiveFailures(t *testing.T) {
 	oldInt, oldLimit, oldProbe, oldRebuild := healthProbeInterval, healthProbeFailLimit, healthProbe, healthRebuildHook
 	healthProbeInterval = 10 * time.Millisecond

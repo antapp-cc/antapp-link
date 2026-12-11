@@ -186,6 +186,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# systemd 默认 90 秒就会杀掉 oneshot：跨境下载 11 MB + 健康检查 + 更新后补跑
+# install/up 都可能超。给足 15 分钟，别让更新死在半路（死在刷新阶段会留下
+# 「新版在跑、dnsmasq/防火墙还是旧形态」的现场）。
+TimeoutStartSec=15min
 ExecStart=%s update -c %s
 `, binaryPath, cfgPath)
 }
@@ -231,6 +235,9 @@ bind-dynamic
 no-resolv
 server=8.8.8.8
 server=1.1.1.1
+# Windows 10 的联网判定走 DNS 探针（解析 dns.msftncsi.com 要求得到这个固定地址），
+# 客户端已把它圈进 NRPT；这里直接应答，不依赖上游回来的值。
+address=/dns.msftncsi.com/131.107.255.255
 filter-AAAA
 no-hosts
 cache-size=1000

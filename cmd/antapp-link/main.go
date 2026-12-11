@@ -15,6 +15,7 @@ import (
 
 	"github.com/antapp-cc/antapp-link/internal/client"
 	"github.com/antapp-cc/antapp-link/internal/pki"
+	"github.com/antapp-cc/antapp-link/internal/setup"
 	"github.com/antapp-cc/antapp-link/internal/update"
 )
 
@@ -215,6 +216,13 @@ func run() int {
 		return 1
 	}
 	defer closeLog()
+
+	// 在线更新只替换 exe、不经过安装器，而「应用和功能」里的显示版本只在安装时写
+	// 一次。每次启动对一次账，免得用户一直看到安装时的旧版本号。失败只记日志：
+	// 它只影响设置页的显示，不影响程序能不能用。
+	if err := setup.SyncUninstallVersion(client.Version); err != nil {
+		logger.Warn("更新「应用和功能」中的版本号失败", "err", err)
+	}
 
 	if inviteArg != "" {
 		if _, err := client.ImportInviteFile(dataDir, inviteArg); err != nil {

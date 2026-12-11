@@ -207,6 +207,10 @@ func Rules(cfg Config, wanIface string) []Rule {
 		{Chain: "INPUT", Args: []string{"-i", cfg.Tunnel.Device, "-p", "udp", "--dport", "53", "-j", "ACCEPT"}},
 		{Chain: "INPUT", Args: []string{"-i", cfg.Tunnel.Device, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"}},
 
+		// 客户端的 NCSI 探测端点就在网关上（系统探测目标被指到 10.10.0.1:80）。
+		// INPUT 默认 DROP 的机器不放行这条，探针就不可达，客户端会退回旧做法。
+		{Chain: "INPUT", Args: []string{"-i", cfg.Tunnel.Device, "-p", "tcp", "--dport", "80", "-j", "ACCEPT"}},
+
 		// 转发端口段对公网开放：服务端转发器（relay）在本机监听这些端口，
 		// 收到连接立即应答、再经隧道转给节点机。
 		{Chain: "INPUT", Args: []string{"-p", "tcp", "--dport", portRange, "-j", "ACCEPT"}},

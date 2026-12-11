@@ -88,6 +88,12 @@ func TestRulesAllowTunnelDNS(t *testing.T) {
 	mustContain(t, rules, "-A INPUT -i antapp0 -p tcp --dport 53 -j ACCEPT")
 }
 
+// 客户端的系统探测目标被指到网关的 80，INPUT 必须放行隧道内来源。
+func TestRulesAllowTunnelNCSIProbe(t *testing.T) {
+	mustContain(t, ruleStrings(Default(), "eth0"),
+		"-A INPUT -i antapp0 -p tcp --dport 80 -j ACCEPT")
+}
+
 func TestRulesFollowConfig(t *testing.T) {
 	cfg := Default()
 	cfg.Tunnel.ClientIP = "10.10.0.9"

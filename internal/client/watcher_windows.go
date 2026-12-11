@@ -454,6 +454,9 @@ func (w *sessionWatcher) reconcile() {
 		return
 	}
 	snap := newSnapshot(gw.Unmap().String(), int(ifIndex), serverNextHop, w.srv.String(), []IfaceDNS{newIface}, w.cfg)
+	// 迁移发生在接管之后，注册表里的探测目标已经是隧道网关；再读一次会把当前值
+	// 当成原值记进快照，断开时就还原不回去（探测目标停在已拆的网关上）。
+	inheritNCSI(&snap, oldSnap)
 	snap.Split = splitLedgerToPersist(newDef.key(), gw, nil, table, existing)
 	pending := &pendingMigration{snap: snap, old: &oldSnap, oldLedgers: withoutLedger(cleanupLeftover, oldSnap.Split)}
 	if live := currentLiveSplitOwnership(); live != nil && live != oldSnap.Split {

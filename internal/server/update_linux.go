@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -105,6 +106,82 @@ func applyUpdate(newBinary string, out io.Writer) error {
 		return rollback(self, backup, err)
 	}
 	return nil
+}
+
+// refreshPendingPath 是「安装态还没同步完」的待办标记。
+//
+// 放 /run：和更新锁同一处，机器重启后自动消失；但正常场景（进程被杀、超时）
+// 它能把下一次 update 叫回来补做。
+const refreshPendingPath = "/run/antapp-link/refresh-pending"
+
+func hasPendingRefresh() bool {
+	_, err := os.Stat(refreshPendingPath)
+	return err == nil
+}
+
+func markPendingRefresh() error {
+	if err := os.MkdirAll(filepath.Dir(refreshPendingPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(refreshPendingPath, []byte("1\n"), 0o644)
+}
+
+func clearPendingRefresh() { _ = os.Remove(refreshPendingPath) }
+
+// refreshAfterUpdate 用刚换上去的新二进制补跑 install + up，把不随二进制替换的
+// 安装态刷新一遍：dnsmasq 配置（NCSI 探针的固定解析等）和 netfilter 规则
+// （隧道内 80 放行等）。
+//
+// 必须在**新二进制**上跑，不能在当前进程里直接生成：此刻进程内存里还是旧代码，
+// 由它拼出来的 dnsmasq 配置和防火墙规则是旧形态，等于把新版配置覆盖回去。
+//
+// 自动更新只替换二进制这一个文件，这两步不补，升级后就得人工跑，忘了就表现为
+// 「新功能没生效」。失败只警告、不回滚：新版已经健康运行，因为配错一行 dnsmasq
+// 就把整个更新判失败、甚至回滚到旧版，代价远大于收益。
+//
+// 两件都不算「完成」时把待办标记留着，下一轮 update 会补做（见 resumePendingRefresh）。
+func refreshAfterUpdate(cfgPath string, out io.Writer) bool {
+	if err := markPendingRefresh(); err != nil {
+		fmt.Fprintf(out, "警告：写安装态刷新待办失败（失败后不会自动重试）: %v\n", err)
+	}
+	ok := true
+	for _, args := range [][]string{
+		{"install", "-c", cfgPath},
+		{"up", "-c", cfgPath},
+	} {
+		// 每条都给上限：install 里有 systemctl restart dnsmasq，卡住时不能把
+		// 整个 update 拖到被 systemd 超时杀掉。
+		cctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		cmd := exec.CommandContext(cctx, binaryPath, args...)
+		cmd.Stdout = out
+		cmd.Stderr = out
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			ok = false
+			fmt.Fprintf(out, "警告：更新后执行 antapp-linkd %s 失败: %v\n", args[0], err)
+			continue
+		}
+		fmt.Fprintf(out, "已同步安装态（antapp-linkd %s）\n", args[0])
+	}
+	if ok {
+		clearPendingRefresh()
+	} else {
+		fmt.Fprintf(out, "安装态同步未完成，下一轮 update 会自动补做（%s 存在即会重试）\n", refreshPendingPath)
+	}
+	return ok
+}
+
+// resumePendingRefresh 补做上一次更新没跑完的安装态同步。
+//
+// 典型场景：update 在刷新阶段被 systemd 超时杀掉，而「已更新到某版本」的记录
+// 已经写下了 —— 不补这一下，那份配置就永远停在旧形态，直到下一版更新。
+func resumePendingRefresh(cfgPath string, out io.Writer) {
+	if os.Geteuid() != 0 || !hasPendingRefresh() {
+		return
+	}
+	fmt.Fprintln(out, "发现上次未完成的安装态同步，补做")
+	refreshAfterUpdate(cfgPath, out)
 }
 
 // rollback 把旧二进制放回去并重启，然后同样做一次健康检查。它自己失败时要讲清旧版本

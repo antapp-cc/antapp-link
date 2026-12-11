@@ -158,6 +158,13 @@ type Snapshot struct {
 	// 不会被恢复。Orig 为 nil 表示原本没有这个值（还原时删除），非 nil 是原值。
 	NCSIProbeArmed bool    `json:"ncsi_probe_armed,omitempty"`
 	NCSIProbeOrig  *uint32 `json:"ncsi_probe_orig,omitempty"`
+
+	// NCSIProbeHostArmed / NCSIProbeHostOrig 记录接管前 NCSI 的探测目标。
+	//
+	// 接管期间把它指到隧道网关上的自建探针（探测只走隧道，不受跨境链路影响），
+	// 断开时按原值还原。同样在 Capture 阶段置位，理由同 NCSIProbeArmed。
+	NCSIProbeHostArmed bool    `json:"ncsi_probe_host_armed,omitempty"`
+	NCSIProbeHostOrig  *string `json:"ncsi_probe_host_orig,omitempty"`
 }
 
 // restoreSnapshots 按旧现场到当前现场恢复；任何一份失败都保留完整磁盘账本供幂等重试。
@@ -652,7 +659,12 @@ const nrptRuleComment = "AntApp Link DNS"
 //
 // 后缀写法（前导点）匹配所有子域，所以 .docker.io 覆盖 registry-1 / auth，
 // .docker.com 覆盖 production.cloudflare / hub。
-var nrptNamespaces = []string{".minepi.com", ".docker.io", ".docker.com"}
+//
+// dns.msftncsi.com 是为 Windows 10 加的：Win10 在无代理时会用 DNS 探针判断联网
+// （解析它、校验 A 记录等于 131.107.255.255），而 Win11 起固定走 HTTP 探针。
+// 光改 ActiveWebProbeHost 管不到 Win10 有线节点机，所以把这个域名也圈进隧道解析，
+// 由服务端 dnsmasq 固定应答正确 IP（见 dnsRelayConfContent）。
+var nrptNamespaces = []string{".minepi.com", ".docker.io", ".docker.com", "dns.msftncsi.com"}
 
 // nrptKeyPath / nrptRuleGUID 是 NRPT 规则在注册表的落脚点。
 // GUID 固定不变：重写即覆盖（幂等），删除按标记扫时也认得出自己。
@@ -767,6 +779,18 @@ func QuarantineSnapshot(path string) {
 	_ = os.Rename(path, path+".corrupt")
 }
 
+// inheritNCSI 让迁移快照沿用首次接管时记下的 NCSI 原值。
+//
+// 迁移发生在接管之后，这时注册表里的探测目标已经是隧道网关；如果再读一次，
+// 会把「当前值」当成原值记进快照，断开时就还原不回去 —— 探测目标停在已拆的
+// 隧道网关上，任务栏会一直显示无 Internet。
+func inheritNCSI(dst *Snapshot, src Snapshot) {
+	dst.NCSIProbeArmed = src.NCSIProbeArmed
+	dst.NCSIProbeOrig = src.NCSIProbeOrig
+	dst.NCSIProbeHostArmed = src.NCSIProbeHostArmed
+	dst.NCSIProbeHostOrig = src.NCSIProbeHostOrig
+}
+
 // newSnapshot 组装快照。
 //
 // serverIP 必须是**已经解析好的 IP**，不是连接码里那个 host —— 连接码可能写域名，
@@ -788,6 +812,11 @@ func newSnapshot(gateway string, ifIndex int, serverNextHop, serverIP string,
 	if origin, ok := readNCSIProbeOrigin(); ok {
 		s.NCSIProbeArmed = true
 		s.NCSIProbeOrig = origin
+	}
+	// 探测目标同理：接管期间改成隧道网关，断开时要还原。
+	if origin, ok := readNCSIProbeHostOrigin(); ok {
+		s.NCSIProbeHostArmed = true
+		s.NCSIProbeHostOrig = origin
 	}
 	return s
 }

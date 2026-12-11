@@ -707,3 +707,34 @@ func writeUninstallEntry(opts Options, exePath string) error {
 	}
 	return k.SetDWordValue("NoRepair", 1)
 }
+
+// SyncUninstallVersion 让「应用和功能」里的版本号跟上实际程序版本。
+//
+// 在线更新只替换 exe、不经过安装器，而显示版本只在安装时写一次；不在这里补一次，
+// 用户会一直看到安装时的旧版本号（设置 > 应用 > 安装的应用）。
+//
+// 卸载项不存在说明是单文件/绿色运行，直接跳过 —— 不该把便携运行登记进「应用和功能」。
+// 只动 DisplayVersion：安装目录、图标、卸载命令由安装器维护，程序被复制到别处运行时
+// 也不能顺手改它们，否则卸载会按错误的目录删东西。
+func SyncUninstallVersion(version string) error {
+	return syncUninstallVersionAt(uninstallKey, version)
+}
+
+func syncUninstallVersionAt(keyPath, version string) error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer k.Close()
+
+	if cur, _, err := k.GetStringValue("DisplayVersion"); err == nil && cur == version {
+		return nil
+	}
+	if err := k.SetStringValue("DisplayVersion", version); err != nil {
+		return fmt.Errorf("写入卸载项版本号: %w", err)
+	}
+	return nil
+}

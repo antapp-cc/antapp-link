@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// 把周期压到毫秒级，否则一个用例要跑 8 小时。
+// 把周期压到毫秒级，否则一个用例要跑满整个周期。
 func withFastRecycle(t *testing.T, every, probe, retry time.Duration, busy uint64) {
 	t.Helper()
 	oldEvery, oldProbe, oldRetry, oldBusy := recycleEvery, recycleBusyProbe, recycleRetry, recycleBusyBytes
@@ -44,7 +44,7 @@ func newRecycleSession() *clientSession {
 	}
 }
 
-// 空闲到点必须返回哨兵错误，让 Run 重建会话 —— 这是「8 小时自动重连」的全部逻辑。
+// 空闲到点必须返回哨兵错误，让 Run 重建会话 —— 这是「定时自动重连」的全部逻辑。
 func TestRecycleAtFiresWhenIdle(t *testing.T) {
 	withFastRecycle(t, 30*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond, 1<<20)
 	s := newRecycleSession()
@@ -96,7 +96,7 @@ func TestRecycleAtDefersWhenBusy(t *testing.T) {
 	if errors.Is(err, errScheduledRecycle) {
 		t.Fatal("正在传数据时不该重建连接")
 	}
-	// 推迟次数要记下来：报告要求能回答「为什么本该 12 小时断一次却没断」
+	// 推迟次数要记下来：报告要求能回答「为什么本该按周期断一次却没断」
 	if s.recycleDeferrals == 0 {
 		t.Fatal("持续繁忙却一次推迟都没记下")
 	}
@@ -136,7 +136,7 @@ func TestRecycleAtStopsOnContextCancel(t *testing.T) {
 	}
 }
 
-// 定期重建必须被翻译成「不是故障」的一句话，否则每 8 小时亮一个警告，
+// 定期重建必须被翻译成「不是故障」的一句话，否则每个周期亮一个警告，
 // 用户会来问「为什么老是断」。
 func TestSessionEndInfoScheduledRecycle(t *testing.T) {
 	lvl, reason := sessionEndInfo(errScheduledRecycle)
@@ -162,7 +162,7 @@ func contains(s, sub string) bool {
 	})()
 }
 
-// 非法值退回默认（24h 开启）：这个开关现在是默认开、环境变量可调。
+// 非法值退回默认（默认开启）：这个开关现在是默认开、环境变量可调。
 func TestEnvRecycleEvery(t *testing.T) {
 	cases := []struct {
 		v    string
@@ -188,10 +188,10 @@ func TestEnvRecycleEvery(t *testing.T) {
 	}
 }
 
-// 默认 24 小时开启：ECMP 路径劣化自检看不出来，只能靠定时换源端口。
+// 默认 48 小时开启：ECMP 路径劣化自检看不出来，只能靠定时换源端口。
 func TestRecycleEnabledByDefault(t *testing.T) {
-	if defaultRecycleEvery != 24*time.Hour {
-		t.Fatalf("默认周期应为 24h，实际 %v", defaultRecycleEvery)
+	if defaultRecycleEvery != 48*time.Hour {
+		t.Fatalf("默认周期应为 48h，实际 %v", defaultRecycleEvery)
 	}
 }
 

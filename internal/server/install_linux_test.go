@@ -45,3 +45,19 @@ func TestBBRReport(t *testing.T) {
 		t.Errorf("提示里要说明何时生效，实际 %q", got)
 	}
 }
+
+// Windows 10 无代理时用 DNS 探针判断联网：解析 dns.msftncsi.com 必须拿到
+// 131.107.255.255。客户端已把这个域名圈进 NRPT，隧道 DNS 这里必须固定应答，
+// 否则 Win10 有线节点机会一直显示「无 Internet」。
+func TestDNSRelayConfPinsNCSIProbe(t *testing.T) {
+	conf := dnsRelayConfContent(Default())
+	for _, want := range []string{
+		"listen-address=10.10.0.1",
+		"filter-AAAA",
+		"address=/dns.msftncsi.com/131.107.255.255",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("dnsmasq 配置缺少 %q，实际：\n%s", want, conf)
+		}
+	}
+}

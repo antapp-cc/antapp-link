@@ -99,7 +99,11 @@ func TestRoutePlanWithoutGateway(t *testing.T) {
 // 拉镜像必超时）。规则的作用域、标记和 GUID 必须准确：作用域只圈这几家（孤儿
 // 规则最坏只影响这些域名），GUID 固定才能幂等覆盖。
 func TestNRPTConstants(t *testing.T) {
-	want := map[string]bool{".minepi.com": false, ".docker.io": false, ".docker.com": false}
+	want := map[string]bool{
+		".minepi.com": false, ".docker.io": false, ".docker.com": false,
+		// Win10 的 DNS 探针靠它：固定解析到 131.107.255.255 才算联网。
+		"dns.msftncsi.com": false,
+	}
 	for _, ns := range nrptNamespaces {
 		if _, ok := want[ns]; !ok {
 			t.Errorf("出现了预期外的 NRPT 作用域 %q", ns)

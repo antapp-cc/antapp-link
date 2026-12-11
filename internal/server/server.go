@@ -253,6 +253,17 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// NCSI 探测端点：让 Windows 的联网判定只走隧道，不依赖跨境链路。起不来
+	// （80 被占用）只警告：图标显示不是隧道可用性的一部分。
+	ncsiAddr := net.JoinHostPort(cfg.Tunnel.ServerIP, "80")
+	if stopNCSI, err := startNCSIProbe(runCtx, cfg, logger); err != nil {
+		logger.Warn("NCSI 探测端点启动失败（任务栏可能显示无 Internet）",
+			"addr", ncsiAddr, "err", err)
+	} else {
+		logger.Info("NCSI 探测端点已就绪", "addr", ncsiAddr)
+		defer stopNCSI()
+	}
+
 	go s.pumpTun(runCtx)
 
 	// 端口转发必须先于 reportStatus 就位：reportStatus 第一轮就会写状态文件，那时

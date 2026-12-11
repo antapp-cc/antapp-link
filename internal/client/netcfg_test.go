@@ -749,3 +749,25 @@ func TestApplyNRPTFallsBackToTunnelDNS(t *testing.T) {
 		t.Errorf("没有隧道网关时不该写 NRPT，实际 called=%v fallback=%v", called, fallback)
 	}
 }
+
+// 迁移快照必须沿用首次 Capture 记下的 NCSI 原值：迁移时注册表里已经是隧道
+// 网关，重新读会把当前值当成原值，断开就还原不回去。
+func TestInheritNCSI(t *testing.T) {
+	origin := "www.msftconnecttest.com"
+	origProbe := uint32(1)
+	src := testSnapshot()
+	src.NCSIProbeArmed = true
+	src.NCSIProbeOrig = &origProbe
+	src.NCSIProbeHostArmed = true
+	src.NCSIProbeHostOrig = &origin
+
+	dst := testSnapshot()
+	inheritNCSI(&dst, src)
+
+	if !dst.NCSIProbeArmed || dst.NCSIProbeOrig == nil || *dst.NCSIProbeOrig != origProbe {
+		t.Errorf("NCSIProbe 字段没继承: %+v", dst.NCSIProbeOrig)
+	}
+	if !dst.NCSIProbeHostArmed || dst.NCSIProbeHostOrig == nil || *dst.NCSIProbeHostOrig != origin {
+		t.Errorf("NCSIProbeHost 字段没继承: %+v", dst.NCSIProbeHostOrig)
+	}
+}

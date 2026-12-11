@@ -66,7 +66,9 @@ antapp-linkd down -c /etc/antapp-link/server.json      # 清理 netfilter
 
 **起不来会自动回滚**到 `$BIN.bak`，并把这一版记进 `/run/antapp-link/update-failed`，之后不再反复重试（否则会变成每小时重启一次服务、把所有节点反复打断）。回滚的判据是 systemd 的 `NRestarts` —— 光看进程 active 或状态文件时间戳都会被"启动→写状态→崩溃→重启→再写"这种循环骗过去。
 
-**升级只替换二进制这一个文件**：不调用 `init`、不碰 `/etc/antapp-link/pki/`、不改 `server.json`、不动已签发的连接码。CA 不变，所以老连接码继续有效。
+**升级只替换二进制，之后自动补跑 `install` + `up`**：不调用 `init`、不碰 `/etc/antapp-link/pki/`、不改 `server.json`、不动已签发的连接码（CA 不变，老连接码继续有效）。健康检查通过后，会用**新二进制**自动执行一次 `antapp-linkd install` 和 `antapp-linkd up`，把 dnsmasq 配置和防火墙规则同步到新版本需要的形态——例如 NCSI 探针的固定解析 `dns.msftncsi.com`、隧道内 80 放行。这两步失败只警告、不触发回滚（隧道已经在新版上健康运行）。
+
+为了不让更新死在半路，`antapp-link-update.service` 带 `TimeoutStartSec=15min`（systemd 对 oneshot 默认只有 90 秒，覆盖不了跨境下载 + 健康检查 + 补跑配置）。如果刷新阶段仍被打断，会留下 `/run/antapp-link/refresh-pending`，下一轮 update 开始时会自动补做；正常完成后标记自动删除。看 `journalctl -u antapp-link-update` 应能看到「已同步安装态」两行。
 
 ### 清单签名（发布时必须做）
 
@@ -152,9 +154,21 @@ bash install.sh --forward 31400-31409
 
 如果你的云服还有别的防火墙前端（安全组 / ufw），记得放行隧道端口。
 
+## NCSI 探测端点（隧道内 80）
+
+`antapp-linkd` 在隧道网关 `10.10.0.1:80` 上返回 `Microsoft Connect Test`，供客户端改写 Windows 的 Internet 探测目标（`ActiveWebProbeHost`）。探测只走隧道到本机，不再依赖云服出口访问 `www.msftconnecttest.com`（Akamai 境外节点，丢包时 Windows 会误报「无 Internet」）。
+
+- 只监听隧道地址，**公网访问不到**，不需要在安全组开放公网 80；`up` 会额外放行隧道接口来源的 80。
+- 80 被其它服务（nginx 等）占用时探针启动失败，`journalctl -u antapp-linkd` 里有 Warn；客户端会退回「关闭主动探测」的旧做法，不影响隧道本身。
+- 排障：`ss -lntp | grep ':80'` 应看到 `10.10.0.1:80`；`curl -s http://10.10.0.1/connecttest.txt` 应返回 `Microsoft Connect Test`。
+
 ## 隧道 DNS 中继（dnsmasq + filter-AAAA）
 
 `install.sh` 会安装 dnsmasq，`antapp-linkd install` 写入 `/etc/dnsmasq.d/antapp.conf`：dnsmasq 监听隧道网关（默认 `10.10.0.1`），上游 8.8.8.8 / 1.1.1.1，并开启 **`filter-AAAA`**。签发的连接码里 DNS 就是网关地址——隧道客户端的全部解析都走这条中继。
+
+配置里还有一条 `address=/dns.msftncsi.com/131.107.255.255`，是给 **Windows 10** 用的：Win10 在无代理时用 DNS 探针判断联网（解析该域名、校验结果等于这个固定地址），Win11 起才固定走 HTTP 探针。客户端会把该域名圈进 NRPT 强制走隧道解析，服务端这里固定应答，Win10 有线节点机才不会误报「无 Internet」。
+
+> 升级注意：服务端自动更新只替换二进制，**不会重写 dnsmasq 配置**。从旧版本升级后要重跑一次 `antapp-linkd install`（或 `install.sh`），这条记录才会写进去。
 
 **为什么必须过滤 AAAA**：隧道只接管 IPv4。把 AAAA（v6 地址）发给客户端，浏览器内核会拿它直连（完全绕开隧道），而 v6 直连多数情况是死路——实测会造成 Chromium 内核应用（如 Pi Desktop）整批内嵌页面白屏。
 

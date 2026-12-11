@@ -118,9 +118,6 @@ func cmdUpdate(stdout, stderr io.Writer, args []string) int {
 		return 1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
 	// 手动执行与 timer 可能撞上：拿不到锁就退出，让另一头把这次更新做完。
 	// 真撞上很危险 —— 两边会抢同一个备份文件和临时文件，后启动的那个可能把别人
 	// 刚换上去的坏版本备份成 .bak，回滚就只能滚回坏的那个。
@@ -136,7 +133,16 @@ func cmdUpdate(stdout, stderr io.Writer, args []string) int {
 			return 0
 		}
 		defer release()
+
+		// 上一次更新可能在刷新安装态时被 systemd 超时打断；先补做，再谈有没有新版本。
+		// 放在锁内、且只在不带 --check 时执行：两个 update 同时改 dnsmasq/netfilter
+		// 会互相覆盖，而 --check 的语义是「只看不动」。
+		resumePendingRefresh(*cfgPath, stdout)
 	}
+
+	// 预算从「真正开始查更新」算起：补做最多占 3 分钟，不能让它挤掉下载的时间。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
 	c := update.NewChecker(Version)
 	m, errs := c.Check(ctx)
@@ -224,6 +230,9 @@ func cmdUpdate(stdout, stderr io.Writer, args []string) int {
 	if werr := writeUpdatedTo(m.Version); werr != nil {
 		fmt.Fprintf(stderr, "警告：收敛记录没写成（%v），版本号没注入的话下一轮还会重装一次\n", werr)
 	}
+	// 二进制已经换好并健康运行；顺带把 dnsmasq 配置与 netfilter 规则刷到新版
+	// 需要的形态，免得每次发版都要人工补跑 install/up。
+	refreshAfterUpdate(*cfgPath, stdout)
 	fmt.Fprintf(stdout, "更新完成：%s → %s\n", Version, m.Version)
 	return 0
 }

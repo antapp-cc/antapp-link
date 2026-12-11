@@ -4,6 +4,10 @@ package client
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows/registry"
@@ -114,7 +118,7 @@ func TestReadNCSIProbeOriginMissingKey(t *testing.T) {
 	}
 }
 
-// TestNewSnapshotArmsNCSI 确认快照在 Capture 阶段就记下了 NCSI 探测状态。
+// TestNewSnapshotArmsNCSI 确认快照在 Capture 阶段就记下了 NCSI 探测状态与目标。
 //
 // 这是崩溃自愈能正确恢复的前提：Apply 改网络之前的落盘必须已经带着这个标记。
 func TestNewSnapshotArmsNCSI(t *testing.T) {
@@ -123,9 +127,144 @@ func TestNewSnapshotArmsNCSI(t *testing.T) {
 	if !s.NCSIProbeArmed {
 		t.Fatalf("快照应在 Capture 阶段就把 NCSI 探测标记为待还原")
 	}
+	if !s.NCSIProbeHostArmed {
+		t.Fatalf("快照应在 Capture 阶段就记下 NCSI 探测目标")
+	}
+}
+
+// TestNCSIProbeHostRoundTrip 验证「读原值 → 指到隧道网关 → 还原」的两种前置状态。
+func TestNCSIProbeHostRoundTrip(t *testing.T) {
+	const testKey = `SOFTWARE\AntAppLinkTest\HostParams`
+	t.Cleanup(func() {
+		_ = registry.DeleteKey(registry.LOCAL_MACHINE, testKey)
+		_ = registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\AntAppLinkTest`)
+	})
+
+	readValue := func() (string, bool) {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, testKey, registry.QUERY_VALUE)
+		if err != nil {
+			return "", false
+		}
+		defer k.Close()
+		v, _, err := k.GetStringValue(ncsiProbeHost)
+		if err != nil {
+			return "", false
+		}
+		return v, true
+	}
+
+	cases := []struct {
+		name   string
+		preset *string // nil = 测试前不写这个值
+	}{
+		{name: "原本没有该值", preset: nil},
+		{name: "原本是系统默认目标", preset: strptr("www.msftconnecttest.com")},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_ = registry.DeleteKey(registry.LOCAL_MACHINE, testKey)
+			k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, testKey, registry.SET_VALUE)
+			if err != nil {
+				t.Fatalf("建临时键: %v", err)
+			}
+			if c.preset != nil {
+				if err := k.SetStringValue(ncsiProbeHost, *c.preset); err != nil {
+					k.Close()
+					t.Fatalf("预置原值: %v", err)
+				}
+			}
+			k.Close()
+
+			origin, ok := readNCSIProbeHostOriginAt(testKey)
+			if !ok {
+				t.Fatalf("读原值应成功")
+			}
+			if (origin == nil) != (c.preset == nil) {
+				t.Fatalf("origin = %v，期望 %v", strPtr(origin), strPtr(c.preset))
+			}
+
+			if err := setNCSIProbeHostAt(testKey, "10.10.0.1"); err != nil {
+				t.Fatalf("设置探测目标: %v", err)
+			}
+			if v, ok := readValue(); !ok || v != "10.10.0.1" {
+				t.Fatalf("设置后 = %q(ok=%v)，期望 10.10.0.1", v, ok)
+			}
+
+			if err := restoreNCSIProbeHostAt(testKey, origin); err != nil {
+				t.Fatalf("还原: %v", err)
+			}
+			if c.preset == nil {
+				if v, ok := readValue(); ok {
+					t.Fatalf("还原后仍存在 = %q，期望被删除", v)
+				}
+			} else {
+				v, ok := readValue()
+				if !ok || v != *c.preset {
+					t.Fatalf("还原后 = %q(ok=%v)，期望 %q", v, ok, *c.preset)
+				}
+			}
+		})
+	}
+}
+
+// TestNCSIProbeReachable 确认只有拿到预期内容才认为探针可用：内容不对时改成
+// 隧道网关会让所有网络判无 Internet，比现状更糟。
+func TestNCSIProbeReachable(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, ncsiProbeBody)
+	}))
+	defer okSrv.Close()
+	if !ncsiProbeReachable(strings.TrimPrefix(okSrv.URL, "http://")) {
+		t.Fatal("返回预期内容时应判可达")
+	}
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "nope")
+	}))
+	defer badSrv.Close()
+	if ncsiProbeReachable(strings.TrimPrefix(badSrv.URL, "http://")) {
+		t.Fatal("内容不匹配时应判不可达")
+	}
+
+	// 连接码里的 gateway 不是合法 IP 时不能拼出指向别处的 URL。
+	if ncsiProbeReachable("not-an-ip/path") {
+		t.Fatal("非法端点应判不可达")
+	}
+}
+
+// TestNCSIProbeTarget 确保写进注册表的是纯 IPv4：NCSI 不接受带端口的 host，
+// 连接码里万一带了端口也要去掉；v6 和非法值一律不用。
+func TestNCSIProbeTarget(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"10.10.0.1", "10.10.0.1", true},
+		{"10.10.0.1:80", "10.10.0.1", true},
+		{"not-an-ip", "", false},
+		{"not-an-ip/path", "", false},
+		{"::1", "", false},
+	}
+	for _, c := range cases {
+		got, ok := ncsiProbeTarget(c.in)
+		if ok != c.ok || got != c.want {
+			t.Errorf("ncsiProbeTarget(%q) = %q,%v，期望 %q,%v", c.in, got, ok, c.want, c.ok)
+		}
+	}
 }
 
 func u32ptr(v uint32) *uint32 { return &v }
+
+func strptr(v string) *string { return &v }
+
+func strPtr(p *string) string {
+	if p == nil {
+		return "nil"
+	}
+	return *p
+}
 
 func fmtPtr(p *uint32) string {
 	if p == nil {

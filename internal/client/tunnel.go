@@ -1666,7 +1666,7 @@ var errScheduledRecycle = errors.New("定期重建连接")
 
 // 自动重建会话的阈值。用 var 而不是 const：测试要把周期压到毫秒级。
 var (
-	// recycleEvery 是自动重建会话的周期。默认 24 小时开启；验证期可以用
+	// recycleEvery 是自动重建会话的周期。默认 48 小时开启；验证期可以用
 	// ANTAPP_RECYCLE=0 关闭、或用别的时间覆盖（见 envRecycleEvery）。
 	//
 	// 历史：链路做了 ECMP，同一条 TCP 流的包固定哈希到某条物理路径上。一旦那条路径
@@ -1698,17 +1698,17 @@ var (
 	//
 	// 主动断开的 TCP 会立刻发 FIN/RST，不存在「对端还在收尾」的情况；3 秒够完成
 	// TLS 握手 + JOIN。缩短它的意义在于 uptime：对外部 Pi 节点来说，这段时间
-	// 转发端口是关的，入站连接会失败重试。8 小时断 3 秒 ≈ 99.99%，断 10 秒 ≈ 99.97%。
+	// 转发端口是关的，入站连接会失败重试。48 小时断 3 秒 ≈ 99.998%。
 	recycleDelay = 3 * time.Second
 )
 
-// defaultRecycleEvery 是定期重建的默认周期：24 小时开启；ANTAPP_RECYCLE=0/off 关闭。
-const defaultRecycleEvery = 24 * time.Hour
+// defaultRecycleEvery 是定期重建的默认周期：48 小时开启；ANTAPP_RECYCLE=0/off 关闭。
+const defaultRecycleEvery = 48 * time.Hour
 
 // envRecycleEvery 从 ANTAPP_RECYCLE 读取定期重建周期：0 / off 关闭，
 // 其余按 Go duration 解析（8h、12h、30m）。
 //
-// 非法值退回默认（24 小时）而不是关闭：这个开关现在是「默认开、环境变量可调」，
+// 非法值退回默认（48 小时）而不是关闭：这个开关现在是「默认开、环境变量可调」，
 // 设错了退回默认比意外关掉兜底更安全；启动日志会把实际生效的值打出来。
 func envRecycleEvery() time.Duration {
 	v := strings.TrimSpace(os.Getenv("ANTAPP_RECYCLE"))
