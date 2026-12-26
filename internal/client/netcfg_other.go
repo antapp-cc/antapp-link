@@ -21,7 +21,7 @@ var refreshSplitRoutesHook func(gw string, ifIndex int, table []string)
 // sessionWatcher 只在 Windows 上有实体；其它平台返回 nil，App 按无守护处理。
 type sessionWatcher struct{}
 
-func startSessionWatcher(context.Context, Snapshot, NetConfig, func(Snapshot) error, func()) (*sessionWatcher, error) {
+func startSessionWatcher(context.Context, Snapshot, NetConfig, func(Snapshot) error, func(), func()) (*sessionWatcher, error) {
 	return nil, nil
 }
 func (w *sessionWatcher) Stop()                {}

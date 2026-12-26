@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -28,13 +29,20 @@ var (
 	relayMaxActive = 256
 )
 
-// relayConn 包一层 net.Conn，记录最后一次有字节流动的时间。
+// relayConn 包一层 net.Conn，记录最后一次有字节流动的时间并保管 upstream 的
+// 生命周期（整条关闭时两端一起关）。
 //
 // 只包外层（accept 来的那条）就够：它的 Read 覆盖「外部→节点机」方向，
 // Write 覆盖「节点机→外部」方向，两个方向任一有流量都会刷新时间戳。
 type relayConn struct {
 	net.Conn
 	lastActive atomic.Int64 // unix nano
+
+	// mu 保护 dial 后的 upstream 登记与整条关闭的互斥：sweep 可能恰好在
+	// DialTimeout 返回、还没开始搬数据时 Close，此时新 dial 出来的 upstream 不能漏掉。
+	mu       sync.Mutex
+	upstream net.Conn
+	closed   bool
 }
 
 func newRelayConn(c net.Conn) *relayConn {
@@ -44,6 +52,34 @@ func newRelayConn(c net.Conn) *relayConn {
 }
 
 func (c *relayConn) touch() { c.lastActive.Store(time.Now().UnixNano()) }
+
+// setUpstream 登记成功后，Close 会同时收掉两端。如果调用前外层已经被 sweep/stop
+// 关闭，返回 false，调用方应立即关闭这条新 dial 出来的 upstream。
+func (c *relayConn) setUpstream(upstream net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.upstream = upstream
+	return true
+}
+
+// Close 收掉外层和已经登记的 upstream。sweep/stop 关闭外层时，对端可能既不写也
+// 不关；只关外层会让反向 io.Copy 永远卡在 upstream.Read，fd、两个协程和 active
+// 名额一起泄漏。正常半关闭仍走 CloseWrite，不经过这里。
+func (c *relayConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	upstream := c.upstream
+	c.mu.Unlock()
+
+	err := c.Conn.Close()
+	if upstream != nil {
+		_ = upstream.Close()
+	}
+	return err
+}
 
 // idleFor 返回这条连接已经静默多久。
 func (c *relayConn) idleFor(now time.Time) time.Duration {

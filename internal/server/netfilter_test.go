@@ -35,9 +35,83 @@ func TestRulesNoDNAT(t *testing.T) {
 	}
 }
 
-// 转发端口段要对公网放行：服务端转发器在本机监听这些端口并立即应答。
+// 转发端口段要对公网放行：TCP 和 UDP 转发器都会在本机监听这些端口。
+// 默认策略 DROP 的机器上少了 UDP 那条，TCP 正常但 UDP 转发全丢。
 func TestRulesOpenForwardPorts(t *testing.T) {
-	mustContain(t, ruleStrings(Default(), "eth0"), "-A INPUT -p tcp --dport 31400:31409 -j ACCEPT")
+	rules := ruleStrings(Default(), "eth0")
+	mustContain(t, rules, "-A INPUT -p tcp --dport 31400:31409 -j ACCEPT")
+	mustContain(t, rules, "-A INPUT -p udp --dport 31400:31409 -j ACCEPT")
+}
+
+// 换段/卸载时两类放行都要清掉，不能只清 TCP 留下旧的 UDP 端口段。
+func TestInputRangeRulesCoverTCPAndUDP(t *testing.T) {
+	rules := inputRangeRules("31500:31509")
+	if len(rules) != 2 {
+		t.Fatalf("转发端口段应同时生成 TCP、UDP 两条规则，实际 %v", rules)
+	}
+	for _, protocol := range []string{"tcp", "udp"} {
+		found := false
+		for _, r := range rules {
+			if r.Chain == "INPUT" && strings.Join(r.Args, " ") ==
+				"-p "+protocol+" --dport 31500:31509 -j ACCEPT" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("缺少 %s 的转发端口段放行规则：%v", protocol, rules)
+		}
+	}
+}
+
+// UDP 转发端口段是本轮才加的，不能把管理员手工写的同形无标记规则当旧版规则
+// 认领并删掉；历史上真实存在过的 TCP 段和其它旧规则仍要能清理。
+func TestLegacyTemplatesDoNotClaimUDPForwardRange(t *testing.T) {
+	cfg := Default()
+	templates := legacyUnmarkedTemplates(cfg, "31500:31509")
+	for _, portRange := range []string{"31400:31409", "31500:31509"} {
+		udpRule := inputRangeRules(portRange)[1]
+		for _, tmpl := range templates {
+			if sameRule(tmpl, udpRule, true) {
+				t.Fatalf("旧版无标记模板不应包含 UDP 端口段 %s：%+v", portRange, tmpl)
+			}
+		}
+		tcpRule := inputRangeRules(portRange)[0]
+		found := false
+		for _, tmpl := range templates {
+			if sameRule(tmpl, tcpRule, true) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("历史上存在过的 TCP 端口段 %s 仍应按无标记模板清理", portRange)
+		}
+	}
+}
+
+func TestRangeRuleOwnedByAppOnlyClaimsHistoricalShapes(t *testing.T) {
+	withComment := func(r Rule, comment string) Rule {
+		r.Args = append(append([]string(nil), r.Args...), "-m", "comment", "--comment", comment)
+		return r
+	}
+	rules := inputRangeRules("31400:31409")
+	tcp, udp := rules[0], rules[1]
+	cases := []struct {
+		name string
+		rule Rule
+		want bool
+	}{
+		{"旧版无标记 TCP", tcp, true},
+		{"带标记 TCP", withComment(tcp, "AntAppLink"), true},
+		{"带标记 UDP", withComment(udp, "AntAppLink"), true},
+		{"无标记 UDP 不做形状认领", udp, false},
+		{"别的程序注释的 UDP", withComment(udp, "OtherVPN"), false},
+	}
+	for _, tc := range cases {
+		if got := rangeRuleOwnedByApp(tc.rule, "31400:31409"); got != tc.want {
+			t.Errorf("%s: rangeRuleOwnedByApp=%v，期望 %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestRulesMasqueradeAndForward(t *testing.T) {

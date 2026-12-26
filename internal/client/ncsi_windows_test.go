@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// TestNCSIProbeRoundTrip 验证「读原值 → 关闭 → 还原」的三种前置状态。
+// TestNCSIProbeRoundTrip 验证「读原值 → 临时开启 → 还原」的三种前置状态。
 //
 // 用临时键而不是真实的 NlaSvc 参数：这个测试不应该改开发机上的系统探测设置，
 // 一旦中途失败把 EnableActiveProbing 留在 0，会影响本机的任务栏网络图标。
@@ -73,11 +73,11 @@ func TestNCSIProbeRoundTrip(t *testing.T) {
 				t.Fatalf("origin = %d，期望 %d", *origin, *c.preset)
 			}
 
-			if err := disableNCSIProbeAt(testKey); err != nil {
-				t.Fatalf("关闭探测: %v", err)
+			if err := enableNCSIProbeAt(testKey); err != nil {
+				t.Fatalf("开启探测: %v", err)
 			}
-			if v, ok := readValue(); !ok || v != 0 {
-				t.Fatalf("关闭后 = %d(ok=%v)，期望 0", v, ok)
+			if v, ok := readValue(); !ok || v != 1 {
+				t.Fatalf("开启后 = %d(ok=%v)，期望 1", v, ok)
 			}
 
 			if err := restoreNCSIProbeAt(testKey, origin); err != nil {
@@ -129,6 +129,9 @@ func TestNewSnapshotArmsNCSI(t *testing.T) {
 	}
 	if !s.NCSIProbeHostArmed {
 		t.Fatalf("快照应在 Capture 阶段就记下 NCSI 探测目标")
+	}
+	if !s.NCSIWebPathArmed || !s.NCSIWebContentArmed || !s.NCSIDNSHostArmed || !s.NCSIDNSContentArmed {
+		t.Fatalf("快照应在 Capture 阶段就记下 NCSI 路径/内容和 DNS 探测参数")
 	}
 }
 
@@ -205,6 +208,113 @@ func TestNCSIProbeHostRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 有些电脑的 NCSI 参数被别的工具改过：只改 ActiveWebProbeHost 不够，路径/内容不匹配
+// 会让自建探针返回的内容被 Windows 判错。安装时必须把四个字符串参数归一，并在断开时
+// 逐个还原（包括原本为 0 的 EnableActiveProbing）。
+func TestInstallNCSIProbeNormalizesAllFieldsAndRestores(t *testing.T) {
+	const testKey = `SOFTWARE\AntAppLinkTest\FullNcsiParams`
+	t.Cleanup(func() {
+		_ = registry.DeleteKey(registry.LOCAL_MACHINE, testKey)
+		_ = registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\AntAppLinkTest`)
+	})
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, testKey)
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, testKey, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		t.Fatalf("建临时键: %v", err)
+	}
+	presets := map[string]string{
+		ncsiProbeHost:           "old.example",
+		ncsiWebProbePathName:    "old-path.txt",
+		ncsiWebProbeContentName: "old-body",
+		ncsiDNSProbeHostName:    "old-dns.example",
+		ncsiDNSProbeContentName: "192.0.2.1",
+	}
+	for name, val := range presets {
+		if err := k.SetStringValue(name, val); err != nil {
+			k.Close()
+			t.Fatalf("预置 %s: %v", name, err)
+		}
+	}
+	if err := k.SetDWordValue(enableActiveProbing, 0); err != nil {
+		k.Close()
+		t.Fatalf("预置 EnableActiveProbing: %v", err)
+	}
+	k.Close()
+
+	snap := Snapshot{NCSIProbeArmed: true, NCSIProbeOrig: u32ptr(0)}
+	for _, item := range []struct {
+		name string
+		flag *bool
+		orig **string
+	}{
+		{ncsiProbeHost, &snap.NCSIProbeHostArmed, &snap.NCSIProbeHostOrig},
+		{ncsiWebProbePathName, &snap.NCSIWebPathArmed, &snap.NCSIWebPathOrig},
+		{ncsiWebProbeContentName, &snap.NCSIWebContentArmed, &snap.NCSIWebContentOrig},
+		{ncsiDNSProbeHostName, &snap.NCSIDNSHostArmed, &snap.NCSIDNSHostOrig},
+		{ncsiDNSProbeContentName, &snap.NCSIDNSContentArmed, &snap.NCSIDNSContentOrig},
+	} {
+		origin, ok := readNCSIStringOriginAt(testKey, item.name)
+		if !ok {
+			t.Fatalf("读 %s 原值失败", item.name)
+		}
+		*item.flag = true
+		*item.orig = origin
+	}
+
+	readString := func(name string) (string, bool) {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, testKey, registry.QUERY_VALUE)
+		if err != nil {
+			return "", false
+		}
+		defer k.Close()
+		v, _, err := k.GetStringValue(name)
+		return v, err == nil
+	}
+	readDword := func() (uint32, bool) {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, testKey, registry.QUERY_VALUE)
+		if err != nil {
+			return 0, false
+		}
+		defer k.Close()
+		v, _, err := k.GetIntegerValue(enableActiveProbing)
+		return uint32(v), err == nil
+	}
+
+	if err := installNCSIProbeAt(testKey, "10.10.0.1", snap); err != nil {
+		t.Fatalf("安装 NCSI 参数: %v", err)
+	}
+	want := map[string]string{
+		ncsiProbeHost:           "10.10.0.1",
+		ncsiWebProbePathName:    ncsiWebProbePathValue,
+		ncsiWebProbeContentName: ncsiProbeBody,
+		ncsiDNSProbeHostName:    ncsiDNSProbeHostValue,
+		ncsiDNSProbeContentName: ncsiDNSProbeContentValue,
+	}
+	for name, expected := range want {
+		if got, ok := readString(name); !ok || got != expected {
+			t.Errorf("%s = %q(ok=%v)，期望 %q", name, got, ok, expected)
+		}
+	}
+	if got, ok := readDword(); !ok || got != 1 {
+		t.Fatalf("EnableActiveProbing = %d(ok=%v)，连接期间应为 1", got, ok)
+	}
+
+	if err := restoreNCSIProbeSettingsAt(testKey, snap); err != nil {
+		t.Fatalf("还原 NCSI 字符串参数: %v", err)
+	}
+	if err := restoreNCSIProbeAt(testKey, snap.NCSIProbeOrig); err != nil {
+		t.Fatalf("还原 EnableActiveProbing: %v", err)
+	}
+	for name, expected := range presets {
+		if got, ok := readString(name); !ok || got != expected {
+			t.Errorf("还原后 %s = %q(ok=%v)，期望 %q", name, got, ok, expected)
+		}
+	}
+	if got, ok := readDword(); !ok || got != 0 {
+		t.Errorf("还原后 EnableActiveProbing = %d(ok=%v)，期望 0", got, ok)
 	}
 }
 

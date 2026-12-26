@@ -29,6 +29,11 @@ import (
 const (
 	// 客户端每 10 秒发一次 PING，这里给六倍宽限，避免网络抖动就误踢。
 	clientDeadAfter = 60 * time.Second
+	// UDP 客户端每 15 秒发一次保活，75 秒（5 个周期）内一个通过 GCM 认证的 UDP 包
+	// 都没收到才判上行失效。阈值要给丢包链路留余量：取 3 个周期时，30% 上行丢包下
+	// 连续 3 个保活丢失就会误杀一条下行仍在正常跑的会话。客户端自己的 lastRx 超时
+	// 更短，下行也死时会先发现；这里专门兜住「下行有流量掩盖上行静默」。
+	udpClientDeadAfter = 75 * time.Second
 	// 与客户端 handshakeTimeout 同界放宽到 30 秒。
 	//
 	// 计时从 accept 之后才开始 —— 客户端还在 SYN 重传时这里根本没有这条连接，所以它管不到
@@ -64,6 +69,9 @@ const (
 	// 一个干净进程 —— 否则节点显示「已连接」却一点流量都不走。
 	statusWatchdogTimeout = 60 * time.Second
 )
+
+// sessionHealthCheckEvery 是会话控制连接/UDP 上行的判活周期。var 只为测试能缩短。
+var sessionHealthCheckEvery = 5 * time.Second
 
 // handshakeLimiter 给外层 TLS 握手加一个有界闸门。
 //
@@ -1012,7 +1020,7 @@ func (s *Server) serveSession(ctx context.Context, sess *session) {
 		}
 	}()
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(sessionHealthCheckEvery)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1026,6 +1034,15 @@ func (s *Server) serveSession(ctx context.Context, sess *session) {
 			if idle := sess.slot(0).idleFor(); idle > clientDeadAfter {
 				s.log.Warn("控制连接长时间没有任何帧，判定掉线", "client", sess.name, "idle", idle.Round(time.Second))
 				return
+			}
+			if u := sess.udpSession(); u != nil {
+				// 客户端只看 lastRx，下行有流量会掩盖上行静默。服务端必须独立检查
+				// 自己是否还在收到通过认证的 UDP 包，否则单向失效会一直“已连接”。
+				if idle := time.Since(time.Unix(0, u.lastClientPacket.Load())); idle > udpClientDeadAfter {
+					s.log.Warn("UDP 数据通道长时间没收到客户端认证包，判定上行失效并重连",
+						"client", sess.name, "idle", idle.Round(time.Second))
+					return
+				}
 			}
 		}
 	}
@@ -1053,30 +1070,34 @@ func (s *Server) registerUDP(sess *session, payload []byte) {
 		s.log.Warn("同一会话重复上报 UDP 端口，已忽略（防止 nonce 复用）", "client", sess.name)
 		return
 	}
-	// 会话可能已经被新连接取代、或正在收尾：先确认自己仍是当前会话再登记。
-	// 放在解析端口/远端之前 —— 便宜，且被取代时不需要 TLS 状态。
-	//
-	// 否则 detach 已经跑过（那时 sess.udp 还是 nil，不会回收），这里再写进 mux 的
-	// 条目就永远没人删 —— 客户端换 IP 重连时每次泄漏一个（含两把 AES Cipher）。
-	s.mu.Lock()
-	current := s.current
-	s.mu.Unlock()
-	if current != sess {
-		s.log.Warn("登记 UDP 会话失败：会话已不是当前会话", "client", sess.name)
-		return
-	}
 	port := int(binary.BigEndian.Uint16(payload))
 	remote, ok := sess.slot(0).conn.RemoteAddr().(*net.TCPAddr)
 	if !ok || sess.tlsConn == nil {
 		s.log.Warn("登记 UDP 会话失败：拿不到 TCP 远端地址", "client", sess.name)
 		return
 	}
+	tlsState := sess.tlsConn.ConnectionState()
+
+	// 会话可能已经被新连接取代、或正在收尾。current 检查、旧条目清理和 addSession
+	// 必须全程持有 s.mu：attach 先发布新 current、后关旧会话，两者之间旧 owner 还是
+	// alive；若在锁外分步做（或只靠 sessionAlive 判断），旧会话迟到的登记可能删掉
+	// 新映射，也可能把已失效但 alive 的旧条目留下来挡住新会话。
+	//
+	// 锁序固定为 s.mu → sess.mu（与 detach 一致）；addSession 内部只拿 udpMux.mu，
+	// 不会反向获取 s.mu。
+	s.mu.Lock()
+	if s.current != sess {
+		s.mu.Unlock()
+		s.log.Warn("登记 UDP 会话失败：会话已不是当前会话", "client", sess.name)
+		return
+	}
 	// IP 只认 TCP 连接的真实远端，端口由控制通道上报 —— 见 udprelay.go 的注释
 	// 自己已是当前会话：同 IP 上的旧条目属于被取代的会话，先摘掉再登记，
 	// 否则旧条目会挡住新会话（allowUDPReplace 看到旧 owner 还活着）。
 	s.udp.dropOtherSessions(remote.IP, sess)
-	u, err := s.udp.addSession(sess, sess.tlsConn.ConnectionState(), remote.IP, port)
+	u, err := s.udp.addSession(sess, tlsState, remote.IP, port)
 	if err != nil {
+		s.mu.Unlock()
 		// 会话收尾竞态下会走到这里（owner 已关闭），属正常，Debug 即可；
 		// 真正的异常（导出密钥失败）极罕见，开 Debug 也能看到。
 		s.log.Debug("登记 UDP 会话失败", "client", sess.name, "err", err)
@@ -1085,16 +1106,7 @@ func (s *Server) registerUDP(sess *session, payload []byte) {
 	sess.mu.Lock()
 	sess.udp = u
 	sess.mu.Unlock()
-	// 登记完才发现会话已经被 detach：把刚写进 mux 的条目回滚，宁可客户端收不到
-	// 回包自己重建，也不留一条没人回收的 UDP 会话。
-	s.mu.Lock()
-	stillCurrent := s.current == sess
 	s.mu.Unlock()
-	if !stillCurrent {
-		s.udp.removeSession(u)
-		s.log.Info("UDP 会话登记已回滚：会话被取代", "client", sess.name)
-		return
-	}
 	s.log.Info("客户端 UDP 数据通道已登记", "client", sess.name,
 		"udp_port", port, "remote_ip", remote.IP.String())
 }

@@ -51,6 +51,10 @@ type udpSession struct {
 	// 下行不走槽位，没有 SlotStatus 可看，这两个数是判断「数据到底通没通」的依据。
 	rxBytes atomic.Uint64
 	txBytes atomic.Uint64
+
+	// lastClientPacket 是最近一次收到通过 GCM 认证的客户端 UDP 包的时间。
+	// 客户端下行正常、上行单向断掉时它不再前进，会话判活靠它识别这种假在线。
+	lastClientPacket atomic.Int64
 }
 
 // sessionAlive 报告会话是否还活着（closed 只在收尾时关闭一次）。
@@ -141,6 +145,7 @@ func (m *udpMux) addSession(owner *session, tlsState tls.ConnectionState, ip net
 		sendSeal: send,
 		owner:    owner,
 	}
+	sess.lastClientPacket.Store(time.Now().UnixNano())
 	sess.peer.Store(&net.UDPAddr{IP: ip, Port: port})
 	m.mu.Lock()
 	if !allowUDPReplace(m.sessions[ip.String()], owner) {
@@ -172,11 +177,13 @@ func (m *udpMux) removeSession(sess *udpSession) {
 	m.mu.Unlock()
 }
 
-// dropOtherSessions 摘掉同 IP 下不属于 keep 的条目。
+// dropOtherSessions 摘掉同 IP 下不属于 keep 的旧条目。
 //
-// 调用方（registerUDP）已经确认 keep 是当前会话：同 IP 的其他条目都属于已被取代的
-// 旧会话。不先摘掉的话，addSession 的 allowUDPReplace 会看到「旧 owner 还活着」
-// 而拒绝新会话的登记，随后旧会话 detach 删掉旧条目，map 就空了 —— 新会话上行全丢。
+// 调用方（registerUDP）必须已经在 Server.mu 下确认 keep 仍是 current，并且直到
+// drop/add 完成都不放锁。这样「旧会话迟到登记」和新会话登记互斥：旧会话要么
+// 还没走到这里就被 current 检查拦下，要么在新会话登记前清掉；不能靠
+// sessionAlive(owner) 判断——attach 先发布新 current、后关闭旧会话，存在旧会话
+// 还 alive 但已被取代的窗口，那种旧条目也必须清掉。
 func (m *udpMux) dropOtherSessions(ip net.IP, keep *session) {
 	key := ip.String()
 	m.mu.Lock()
@@ -231,6 +238,7 @@ func (m *udpMux) readLoop() {
 		}
 		// 认证通过了，才承认这个来源端口
 		m.confirmPeer(sess, from)
+		sess.lastClientPacket.Store(time.Now().UnixNano())
 		sess.rxBytes.Add(uint64(len(plain)))
 		if len(plain) == 0 {
 			// 空负载 = 客户端的保活包。回一个空的加密包，让它的 lastRx 能刷新 ——

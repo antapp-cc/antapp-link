@@ -47,30 +47,25 @@ func readNCSIProbeOriginAt(keyPath string) (origin *uint32, ok bool) {
 	if v, _, err := k.GetIntegerValue(enableActiveProbing); err == nil {
 		n := uint32(v)
 		return &n, true
+	} else if !errors.Is(err, registry.ErrNotExist) {
+		return nil, false
 	}
 	return nil, true
 }
 
-// disableNCSIProbe 关掉 Windows 的 NCSI 主动探测。
+// enableNCSIProbeAt 在连接期间确保 NCSI 主动探测是开的。
 //
-// 这现在是回退路径：正常连接会把探测目标指到隧道网关的自建探针（见
-// setNCSIProbeHost），探测照常进行、只是不再走跨境链路。只有探针不可用时
-// （服务端旧版本没有它，或 80 被占用）才退回这里，把探测关掉了事。
-//
-// 关掉它并不理想（微软不建议禁用活动探测），但比让探测反复打 Akamai 失败、
-// 任务栏一直挂「无 Internet」小地球要好；断开时按快照记下的原值恢复。
-func disableNCSIProbe() error {
-	return disableNCSIProbeAt(ncsiParamsKey)
-}
-
-func disableNCSIProbeAt(keyPath string) error {
+// 不能走「关主动探测」的捷径：微软明确要求活动探测必须开启，关掉之后 Windows
+// 缺少判定依据，任务栏仍可能显示小地球。有些电脑本来就把 EnableActiveProbing
+// 设成 0（旧版回退或别的工具改的），必须临时改回 1，断开时再按原值恢复。
+func enableNCSIProbeAt(keyPath string) error {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, keyPath, registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("打开 NlaSvc 探测参数键: %w", err)
 	}
 	defer k.Close()
-	if err := k.SetDWordValue(enableActiveProbing, 0); err != nil {
-		return fmt.Errorf("关闭 NCSI 主动探测: %w", err)
+	if err := k.SetDWordValue(enableActiveProbing, 1); err != nil {
+		return fmt.Errorf("开启 NCSI 主动探测: %w", err)
 	}
 	return nil
 }
@@ -111,6 +106,17 @@ const (
 	// 服务端探针与这里必须逐字一致：200 + "Microsoft Connect Test"。
 	ncsiProbePath = "/connecttest.txt"
 	ncsiProbeBody = "Microsoft Connect Test"
+
+	ncsiWebProbePathName    = "ActiveWebProbePath"
+	ncsiWebProbeContentName = "ActiveWebProbeContent"
+	ncsiDNSProbeHostName    = "ActiveDnsProbeHost"
+	ncsiDNSProbeContentName = "ActiveDnsProbeContent"
+
+	// ActiveWebProbePath 注册表值不带前导斜杠；ActiveWebProbeContent 要与服务端响应
+	// 完全一致。DNS 探针的固定 A 记录由服务端 dnsmasq 返回。
+	ncsiWebProbePathValue    = "connecttest.txt"
+	ncsiDNSProbeHostValue    = "dns.msftncsi.com"
+	ncsiDNSProbeContentValue = "131.107.255.255"
 )
 
 // readNCSIProbeHostOrigin 在接管前读当前的探测目标原值。
@@ -122,6 +128,10 @@ func readNCSIProbeHostOrigin() (*string, bool) {
 }
 
 func readNCSIProbeHostOriginAt(keyPath string) (*string, bool) {
+	return readNCSIStringOriginAt(keyPath, ncsiProbeHost)
+}
+
+func readNCSIStringOriginAt(keyPath, valueName string) (*string, bool) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE)
 	if err != nil {
 		if errors.Is(err, registry.ErrNotExist) {
@@ -131,37 +141,35 @@ func readNCSIProbeHostOriginAt(keyPath string) (*string, bool) {
 	}
 	defer k.Close()
 
-	if v, _, err := k.GetStringValue(ncsiProbeHost); err == nil {
+	if v, _, err := k.GetStringValue(valueName); err == nil {
 		return &v, true
+	} else if !errors.Is(err, registry.ErrNotExist) {
+		return nil, false
 	}
 	return nil, true
 }
 
-// setNCSIProbeHost 把系统探测目标指到隧道网关上的自建端点。
-func setNCSIProbeHost(host string) error {
-	return setNCSIProbeHostAt(ncsiParamsKey, host)
+func setNCSIProbeHostAt(keyPath, host string) error {
+	return setNCSIStringAt(keyPath, ncsiProbeHost, host)
 }
 
-func setNCSIProbeHostAt(keyPath, host string) error {
+func setNCSIStringAt(keyPath, valueName, value string) error {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, keyPath, registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("打开 NlaSvc 探测参数键: %w", err)
 	}
 	defer k.Close()
-	if err := k.SetStringValue(ncsiProbeHost, host); err != nil {
-		return fmt.Errorf("设置 NCSI 探测目标: %w", err)
+	if err := k.SetStringValue(valueName, value); err != nil {
+		return fmt.Errorf("设置 NCSI 参数 %s: %w", valueName, err)
 	}
 	return nil
 }
 
-// restoreNCSIProbeHost 按接管前记下的原值还原探测目标：原本有值就写回，原本
-// 没有就删除该值（删掉等价于系统默认）。断开时必须在 DNS/路由还原之后调用，
-// 那时探测已经能走回物理网卡。
-func restoreNCSIProbeHost(origin *string) error {
-	return restoreNCSIProbeHostAt(ncsiParamsKey, origin)
+func restoreNCSIProbeHostAt(keyPath string, origin *string) error {
+	return restoreNCSIStringAt(keyPath, ncsiProbeHost, origin)
 }
 
-func restoreNCSIProbeHostAt(keyPath string, origin *string) error {
+func restoreNCSIStringAt(keyPath, valueName string, origin *string) error {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.SET_VALUE)
 	if err != nil {
 		if errors.Is(err, registry.ErrNotExist) {
@@ -172,13 +180,13 @@ func restoreNCSIProbeHostAt(keyPath string, origin *string) error {
 	defer k.Close()
 
 	if origin != nil {
-		if err := k.SetStringValue(ncsiProbeHost, *origin); err != nil {
-			return fmt.Errorf("还原 NCSI 探测目标: %w", err)
+		if err := k.SetStringValue(valueName, *origin); err != nil {
+			return fmt.Errorf("还原 NCSI 参数 %s: %w", valueName, err)
 		}
 		return nil
 	}
-	if err := k.DeleteValue(ncsiProbeHost); err != nil && !errors.Is(err, registry.ErrNotExist) {
-		return fmt.Errorf("删除 NCSI 探测目标: %w", err)
+	if err := k.DeleteValue(valueName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("删除 NCSI 参数 %s: %w", valueName, err)
 	}
 	return nil
 }
@@ -233,4 +241,117 @@ func ncsiProbeReachable(endpoint string) bool {
 		return false
 	}
 	return strings.Contains(string(body), ncsiProbeBody)
+}
+
+// captureNCSIProbeSettings 在接管前记下所有会被修改的 NCSI 值。只要有一项读失败
+// 就不记该项（不写也就无需还原），不能拿零值冒充原值。
+func captureNCSIProbeSettings(s *Snapshot) {
+	if origin, ok := readNCSIProbeOrigin(); ok {
+		s.NCSIProbeArmed, s.NCSIProbeOrig = true, origin
+	}
+	if origin, ok := readNCSIProbeHostOrigin(); ok {
+		s.NCSIProbeHostArmed, s.NCSIProbeHostOrig = true, origin
+	}
+	if origin, ok := readNCSIStringOriginAt(ncsiParamsKey, ncsiWebProbePathName); ok {
+		s.NCSIWebPathArmed, s.NCSIWebPathOrig = true, origin
+	}
+	if origin, ok := readNCSIStringOriginAt(ncsiParamsKey, ncsiWebProbeContentName); ok {
+		s.NCSIWebContentArmed, s.NCSIWebContentOrig = true, origin
+	}
+	if origin, ok := readNCSIStringOriginAt(ncsiParamsKey, ncsiDNSProbeHostName); ok {
+		s.NCSIDNSHostArmed, s.NCSIDNSHostOrig = true, origin
+	}
+	if origin, ok := readNCSIStringOriginAt(ncsiParamsKey, ncsiDNSProbeContentName); ok {
+		s.NCSIDNSContentArmed, s.NCSIDNSContentOrig = true, origin
+	}
+}
+
+// installNCSIProbe 把四个探测参数写成与自建探针匹配的确定值，并临时打开主动探测。
+// 只改快照里记录过原值的项；任何一项失败都返回错误，断开时由快照统一还原。
+func installNCSIProbe(target string, s Snapshot) error {
+	return installNCSIProbeAt(ncsiParamsKey, target, s)
+}
+
+func installNCSIProbeAt(keyPath, target string, s Snapshot) error {
+	var errs []error
+	if s.NCSIWebPathArmed {
+		if err := setNCSIStringAt(keyPath, ncsiWebProbePathName, ncsiWebProbePathValue); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIWebContentArmed {
+		if err := setNCSIStringAt(keyPath, ncsiWebProbeContentName, ncsiProbeBody); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIDNSHostArmed {
+		if err := setNCSIStringAt(keyPath, ncsiDNSProbeHostName, ncsiDNSProbeHostValue); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIDNSContentArmed {
+		if err := setNCSIStringAt(keyPath, ncsiDNSProbeContentName, ncsiDNSProbeContentValue); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := setNCSIStringAt(keyPath, ncsiProbeHost, target); err != nil {
+		errs = append(errs, err)
+	}
+	if s.NCSIProbeArmed {
+		if err := enableNCSIProbeAt(keyPath); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// restoreNCSIProbeSettings 把连接期间改过的探测参数（Host、路径、内容、DNS）一起
+// 还原。断开时必须在 DNS/路由还原之后调用，那时探测已经能走回物理网卡。
+func restoreNCSIProbeSettings(s Snapshot) error {
+	return restoreNCSIProbeSettingsAt(ncsiParamsKey, s)
+}
+
+func restoreNCSIProbeSettingsAt(keyPath string, s Snapshot) error {
+	var errs []error
+	if s.NCSIWebPathArmed {
+		if err := restoreNCSIStringAt(keyPath, ncsiWebProbePathName, s.NCSIWebPathOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIWebContentArmed {
+		if err := restoreNCSIStringAt(keyPath, ncsiWebProbeContentName, s.NCSIWebContentOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIDNSHostArmed {
+		if err := restoreNCSIStringAt(keyPath, ncsiDNSProbeHostName, s.NCSIDNSHostOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIDNSContentArmed {
+		if err := restoreNCSIStringAt(keyPath, ncsiDNSProbeContentName, s.NCSIDNSContentOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.NCSIProbeHostArmed {
+		if err := restoreNCSIStringAt(keyPath, ncsiProbeHost, s.NCSIProbeHostOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// rollbackNCSIProbe 在预置后发现服务端探针不可用时，只回退 NCSI 参数，不碰路由。
+// 快照仍保留到断开，届时 Idempotent 恢复不会产生副作用。
+func rollbackNCSIProbe(s Snapshot) error {
+	var errs []error
+	if err := restoreNCSIProbeSettings(s); err != nil {
+		errs = append(errs, err)
+	}
+	if s.NCSIProbeArmed {
+		if err := restoreNCSIProbe(s.NCSIProbeOrig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

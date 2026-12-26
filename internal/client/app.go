@@ -408,6 +408,14 @@ func (a *App) connectSlow(inv pki.Invite, noNetCfg bool, statePath string) error
 	a.mu.Lock()
 	a.connectCancelable = false
 	a.mu.Unlock()
+	// 接管网络会触发 NCSI 的首次主动探测；必须在这之前就把探测参数指到隧道
+	// 网关。否则 Windows 会先用默认的微软地址探一轮，判断成「无 Internet」后
+	// 再改注册表，部分机器要等约 30 秒陈旧阈值才刷新任务栏（实测）。
+	if target, ok := ncsiProbeTarget(cfg.Gateway); ok && snap.NCSIProbeHostArmed {
+		if err := installNCSIProbe(target, snap); err != nil {
+			a.log.Warn("预置系统 Internet 探测参数失败", "err", err)
+		}
+	}
 	if err := a.takeOver(&snap, cfg, statePath,
 		(*Snapshot).Apply, SaveSnapshot, restoreSnapshotFn); err != nil {
 		_ = dev.Close()
@@ -524,7 +532,7 @@ func (a *App) startTunnel(cfg NetConfig, dev Device, inv pki.Invite, snap *Snaps
 	// 网络出口守护：换 Wi-Fi/插网线/睡眠唤醒时自动迁移绕行路由、DNS、
 	// 国内分流，并唤醒隧道立刻重连。失败不阻断连接，只是降级为旧行为
 	// （出口变化后需手动断开重连）。
-	w, err := startSessionWatcher(ctx, *snap, cfg, a.updateSnapshot, tunnel.Kick)
+	w, err := startSessionWatcher(ctx, *snap, cfg, a.updateSnapshot, tunnel.Kick, tunnel.ReconnectNow)
 	if err != nil {
 		a.log.Warn("网络变化监听启动失败", "err", err)
 	} else {
@@ -746,8 +754,8 @@ func (a *App) watchHealth(ctx context.Context) {
 	case <-time.After(1500 * time.Millisecond):
 	}
 
-	// 隧道通了，才动系统探测目标：Apply 阶段网关还不可达，那时候探测必然失败。
-	// 放在自检之前，任务栏图标能早一轮恢复。
+	// 探测参数已在 Apply 前预置；隧道通了再确认自建探针真的可用（不可用则回退）
+	// 并刷新 NLA。放在自检之前，任务栏图标能早一轮恢复。
 	if ctx.Err() == nil {
 		a.applyNCSIProbe(ctx)
 	}
@@ -790,13 +798,17 @@ func (a *App) watchHealth(ctx context.Context) {
 	}
 }
 
-// applyNCSIProbe 把 Windows 的 Internet 探测目标指到隧道网关上的自建探针。
+// applyNCSIProbe 在隧道通后确认预置的自建探针真的可用，不可用则回退。
 //
-// 为什么不在 Apply 里做：Apply 跑在隧道建立之前，那时网关地址没人应答，探测
-// 必然失败，只会白等一个超时。必须等隧道握手成功、路由落定之后再改。
+// 参数本身已在 connectSlow 里、网络 Apply 之前预置（见那里的注释）：NCSI 的
+// 首次主动探测由接管网络触发，等握手成功后再改就已经晚了。
+// 这里不重启 NlaSvc：实测 NCSI 的 ActiveHttpProbeSucceeded 事件后约 0.1 秒
+// NLA 就自然更新为 Internet；在首次探测尚未完成时重启服务反而会漏掉通知，
+// 让任务栏等约 30 秒的陈旧阈值。
 //
-// 探针不可用（旧服务端没有它、80 被占用）就退回旧做法：关掉主动探测。那让
-// 状态不可知，但比让探测反复打跨境节点失败、任务栏一直挂小地球要好。
+// 预置后发现探针不可用（旧服务端没有它、80 被占用）就回退为系统原探测设置，
+// 不能把一个不可达的目标留在注册表里，也不能关掉主动探测——微软明确要求
+// 活动探测开启，关掉只会让 Windows 没有判定依据。
 //
 // 拿 netTxnMu 是为了和断开还原串行：否则用户点断开的瞬间这里可能刚写进去，
 // 还原已经跑完，注册表就停在了一个指向已拆隧道的值上 —— 而断开成功会删掉
@@ -820,17 +832,36 @@ func (a *App) applyNCSIProbe(ctx context.Context) {
 		return
 	}
 
-	if !ncsiProbeReachable(cfg.Gateway) {
-		if snap.NCSIProbeArmed {
-			if err := disableNCSIProbe(); err != nil {
-				a.log.Warn("关闭系统 Internet 探测失败（任务栏可能显示小地球）", "err", err)
+	// 刚连上时路由/网关可能还在收敛。探针检查多给两次机会，避免一次瞬时失败
+	// 就把预置的探针误判为不可用而回退到原设置。
+	reachable := false
+	for attempt := 1; attempt <= 3; attempt++ {
+		if ncsiProbeReachable(cfg.Gateway) {
+			reachable = true
+			break
+		}
+		if attempt < 3 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
 			}
 		}
+	}
+	if !reachable {
+		// 预置可能已经把系统探测指到网关；探针不可用时必须回退，不能把一个
+		// 不可达的目标留在注册表里，那会让任务栏稳定显示小地球。
+		if err := rollbackNCSIProbe(snap); err != nil {
+			a.log.Warn("还原系统 Internet 探测参数失败", "err", err)
+		}
+		a.log.Warn("隧道内 NCSI 探针暂不可达，已还原系统原 Internet 探测设置")
 		return
 	}
-	if err := setNCSIProbeHost(target); err != nil {
-		a.log.Warn("设置系统 Internet 探测目标失败（任务栏可能显示小地球）", "err", err)
+	if err := installNCSIProbe(target, snap); err != nil {
+		a.log.Warn("设置系统 Internet 探测参数失败（任务栏可能显示小地球）", "err", err)
+		return
 	}
+	a.log.Info("系统 Internet 探测已切到隧道网关")
 }
 
 // 长期运行时的出网自检参数。用 var 而不是 const：测试要把节奏压到毫秒级。

@@ -185,6 +185,23 @@ func Backoff(attempt int) time.Duration {
 	return d
 }
 
+// sessionStableAfter 是一次连接「算真正可用」的最短存活时间。只完成握手就清零
+// 退避会让被服务端立刻取代/关闭的连接固定每 10 秒重连一次，永远退不出这个节拍。
+const sessionStableAfter = 30 * time.Second
+
+func sessionResetsBackoff(connected bool, uptime time.Duration) bool {
+	return connected && uptime >= sessionStableAfter
+}
+
+// nextBackoffAttempt 返回等待下一次重连前应推进到的退避档位。主动定期重建
+// 不是失败，不能让后续真正的断线从更大的退避起步。
+func nextBackoffAttempt(attempt int, err error) int {
+	if errors.Is(err, errScheduledRecycle) || attempt >= 10 {
+		return attempt
+	}
+	return attempt + 1
+}
+
 // DropStats 按原因分类的上行丢包计数。
 //
 // 以前只有一个 pktDrops，涨上去分不清是网卡读循环跟不上、目标槽是空的、还是某条
@@ -222,6 +239,13 @@ type Tunnel struct {
 	// wake 在网络出口迁移时被 watcher 触发：把重连从「最长 3 分钟退避」变成
 	// 「网络一恢复立刻试」。带缓冲，连续多次通知合并成一次。
 	wake chan struct{}
+
+	// attemptMu 串行化当前建连尝试的 cancel 登记与 ReconnectNow：迁移通知不能在
+	// 「还没登记取消函数」的窗口里被漏掉。ReconnectNow 只取消一次 attempt，
+	// 不直接碰连接对象，dial / TLS / HELLO / UDP probe / sess.run 都会随之退出。
+	attemptMu     sync.Mutex
+	attemptCancel context.CancelFunc
+	reconnectSeq  atomic.Uint64
 
 	// Trace 是联调用的顺序追踪（nil = 关闭，零开销）。它记录每个包的槽位，
 	// 用来断言「同一内层流始终走同一条外层连接」。
@@ -284,11 +308,45 @@ func NewTunnel(inv pki.Invite, dev Device, logger *slog.Logger) *Tunnel {
 		pktCh: make(chan []byte, pktQueueDepth), readErr: make(chan error, 1)}
 }
 
-// Kick 唤醒重连循环。非阻塞：正在连接时通知被丢弃，无害。
+// Kick 只负责把正在退避等待的 Run 叫醒，不会打断活着的建连或会话。
 func (t *Tunnel) Kick() {
+	t.signalWake()
+}
+
+func (t *Tunnel) signalWake() {
 	select {
 	case t.wake <- struct{}{}:
 	default:
+	}
+}
+
+func (t *Tunnel) drainWake() {
+	for {
+		select {
+		case <-t.wake:
+		default:
+			return
+		}
+	}
+}
+
+// ReconnectNow 在网络出口已实际迁移后取消当前建连尝试（含已建立的会话），
+// 让 Run 立刻开始一次新连接。
+//
+// 不能只在 activeSession 上 closeAll：dial、TLS 握手、等 HELLO_ACK 和 UDP probe
+// 阶段还没有 activeSession，必须取消整个 attempt context 才能立刻退出。
+// 每次通知递增 reconnectSeq，Run 据此把这次主动取消与普通断线区分开：不记失败、
+// 不推进退避，也不会把本次的 wake 令牌留到下一会话再偷跑一次退避。
+func (t *Tunnel) ReconnectNow() {
+	t.attemptMu.Lock()
+	t.reconnectSeq.Add(1)
+	cancel := t.attemptCancel
+	if cancel == nil {
+		t.signalWake() // Run 正在退避等待；没有 attempt 可取消
+	}
+	t.attemptMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -485,6 +543,10 @@ func (t *Tunnel) Run(ctx context.Context) error {
 	go t.readPump(runCtx, cancelRead)
 
 	attempt := 0
+	t.attemptMu.Lock()
+	handledReconnect := t.reconnectSeq.Load()
+	t.drainWake() // 进入 Run 前遗留的令牌已被这次立即尝试覆盖，别让它污染后续退避
+	t.attemptMu.Unlock()
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -502,12 +564,42 @@ func (t *Tunnel) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		connected, err := t.session(runCtx)
+
+		// 迁移通知和 attempt 的 cancel 登记在同一把锁下：ReconnectNow 要么看到
+		// cancel 并打断这次尝试，要么把序号留给下面开始的下一次尝试，不会漏。
+		t.attemptMu.Lock()
+		if seq := t.reconnectSeq.Load(); seq != handledReconnect {
+			handledReconnect = seq
+			attempt = 0
+			t.drainWake()
+		}
+		attemptCtx, cancelAttempt := context.WithCancel(runCtx)
+		t.attemptCancel = cancelAttempt
+		t.attemptMu.Unlock()
+
+		connected, uptime, err := t.session(attemptCtx)
+
+		t.attemptMu.Lock()
+		t.attemptCancel = nil
+		reconnected := t.reconnectSeq.Load() != handledReconnect
+		if reconnected {
+			handledReconnect = t.reconnectSeq.Load()
+			attempt = 0
+			t.drainWake()
+		}
+		t.attemptMu.Unlock()
+		cancelAttempt()
+
 		if ctx.Err() != nil {
 			return nil
 		}
-		if connected {
-			// 成功握手过就重置退避，避免一次偶发断线让后续重连一直等 3 分钟
+		if reconnected {
+			// 主动迁移取消的尝试不算失败，也不打“会话结束”告警。
+			continue
+		}
+		if sessionResetsBackoff(connected, uptime) {
+			// 稳定用过才重置退避：握手完立刻被踢也会返回 connected=true，不能让它
+			// 把 attempt 清零成固定 10 秒一轮的互踢。
 			attempt = 0
 		}
 		// 定期重建用短退避。
@@ -544,11 +636,17 @@ func (t *Tunnel) Run(ctx context.Context) error {
 			continue
 		case <-t.wake:
 			// 网络出口刚迁移完（watcher 通知），立刻重试而不是干等退避计时
+			if t.reconnectSeq.Load() != handledReconnect {
+				t.attemptMu.Lock()
+				handledReconnect = t.reconnectSeq.Load()
+				t.drainWake()
+				t.attemptMu.Unlock()
+				attempt = 0
+				continue
+			}
 		case <-time.After(retryIn):
 		}
-		if attempt < 10 {
-			attempt++
-		}
+		attempt = nextBackoffAttempt(attempt, err)
 	}
 }
 
@@ -704,13 +802,13 @@ func tuneTCPBuffers(conn net.Conn) {
 }
 
 // session 建立一次完整会话并在其上搬运数据，返回是否成功握过手。
-func (t *Tunnel) session(ctx context.Context) (bool, error) {
+func (t *Tunnel) session(ctx context.Context) (bool, time.Duration, error) {
 	if _, err := pki.ParseMode(string(t.inv.Mode)); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	tlsCfg, err := pki.ClientTLSConfig(t.inv)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	// dial、TLS 握手、等 HELLO_ACK 三段共用一个总预算：三段各给 30 秒的话最坏会拖到 90 秒，
@@ -722,7 +820,7 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 	dialer := &net.Dialer{}
 	raw, err := dialer.DialContext(hctx, "tcp", t.inv.Server)
 	if err != nil {
-		return false, fmt.Errorf("连接 %s: %w", t.inv.Server, err)
+		return false, 0, fmt.Errorf("连接 %s: %w", t.inv.Server, err)
 	}
 	tuneTCPBuffers(raw)
 	conn := tls.Client(raw, tlsCfg)
@@ -730,7 +828,7 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 
 	if err := conn.HandshakeContext(hctx); err != nil {
 		raw.Close()
-		return false, fmt.Errorf("TLS 握手（证书或网络问题）: %w", err)
+		return false, 0, fmt.Errorf("TLS 握手（证书或网络问题）: %w", err)
 	}
 	defer conn.Close()
 
@@ -750,13 +848,13 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 		"sid": sid, "members": wantMembers, "member": 0, "mode": mode,
 	})
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if dl, ok := hctx.Deadline(); ok {
 		_ = conn.SetWriteDeadline(dl)
 	}
 	if err := proto.WriteFrame(conn, proto.TypeHello, hello); err != nil {
-		return false, fmt.Errorf("发 HELLO: %w", err)
+		return false, 0, fmt.Errorf("发 HELLO: %w", err)
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 
@@ -765,19 +863,19 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 	}
 	typ, payload, err := proto.ReadFrame(conn)
 	if err != nil {
-		return false, fmt.Errorf("等 HELLO_ACK: %w", err)
+		return false, 0, fmt.Errorf("等 HELLO_ACK: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	if typ == proto.TypeBye {
-		return false, fmt.Errorf("服务端拒绝连接: %s", string(payload))
+		return false, 0, fmt.Errorf("服务端拒绝连接: %s", string(payload))
 	}
 	if typ != proto.TypeHelloAck {
-		return false, fmt.Errorf("期望 HELLO_ACK，收到 %s", typ.String())
+		return false, 0, fmt.Errorf("期望 HELLO_ACK，收到 %s", typ.String())
 	}
 
 	var ack Ack
 	if err := json.Unmarshal(payload, &ack); err != nil {
-		return false, fmt.Errorf("解析 HELLO_ACK: %w", err)
+		return false, 0, fmt.Errorf("解析 HELLO_ACK: %w", err)
 	}
 	// 一条说完建连结果，且必须能在一行放得下（日志区一行约 73 个宽度单位，
 	// 中文算两格）。所以只留服务端地址和并行数：
@@ -816,7 +914,7 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 			//
 			// 返回 false：通道没建起来就不算「连上过」。返回 true 会让 Run 把退避清零，
 			// UDP 端口被封时变成每十几秒一次「握手 → 探测 5 秒 → 失败」的死循环。
-			return false, fmt.Errorf("UDP 数据通道不可用（%s 模式下数据只走 UDP，不回退 TCP）: %w",
+			return false, 0, fmt.Errorf("UDP 数据通道不可用（%s 模式下数据只走 UDP，不回退 TCP）: %w",
 				t.inv.Mode, uerr)
 		}
 		sess.udp = u
@@ -838,7 +936,9 @@ func (t *Tunnel) session(ctx context.Context) (bool, error) {
 	}
 
 	cancel() // 建连结束：后面的读循环与保活只受外层 ctx 约束
-	return true, sess.run(ctx)
+	connectedAt := time.Now()
+	err = sess.run(ctx)
+	return true, time.Since(connectedAt), err
 }
 
 // drainPending 非阻塞清空 pktCh，返回丢掉的包数。最多清一个队列深度：readPump

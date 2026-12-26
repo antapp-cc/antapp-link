@@ -270,7 +270,8 @@ var (
 func HandoffPending() bool { return handoffEnvID != "" }
 
 // MarkStartupReady 由新版在「单实例互斥体、工作目录、日志、网络自愈都完成，
-// 且图标、窗口、托盘也建起来」之后调用；现在这个时点在 client.RunUI 里。
+// 且主窗口也建起来」之后调用；现在这个时点在 client.RunUI 里。托盘认领失败
+// 不阻塞启动，主窗口会先可用并在后台自动补建托盘。
 // 这是旧进程唯一会据以退出的信号，任何更早的时点都等于重演问题 1：
 // 界面起不来的新版被当成更新成功，旧进程退出后用户手上什么都没有。
 func MarkStartupReady() error {

@@ -174,6 +174,56 @@ func TableOrDefault(t string) string {
 	return t
 }
 
+// inputRangeRules 是转发端口段在 INPUT 的放行模板。UDP 转发不区分隧道 mode，
+// 总是和 TCP 转发一起监听，因此防火墙放行也必须成对出现；换段和卸载都按这份
+// 模板清理，避免只删 TCP 留下旧 UDP 口。
+func inputRangeRules(portRange string) []Rule {
+	return []Rule{
+		{Chain: "INPUT", Args: []string{"-p", "tcp", "--dport", portRange, "-j", "ACCEPT"}},
+		{Chain: "INPUT", Args: []string{"-p", "udp", "--dport", portRange, "-j", "ACCEPT"}},
+	}
+}
+
+func isUDPForwardRangeRule(r Rule, portRange string) bool {
+	return portRange != "" && sameRule(r, inputRangeRules(portRange)[1], true)
+}
+
+// legacyUnmarkedTemplates 是 Down 仅凭规则形状就能认领的旧版无标记规则。
+// UDP 转发端口段的放行是本轮新增的，历史上没有无标记版本：管理员手工加过的
+// 同形规则不能被当成本项目的旧规则删掉，只有带 marker 或账本里的才归我们清理。
+func legacyUnmarkedTemplates(cfg Config, prevRange string) []Rule {
+	currentRange := fmt.Sprintf("%d:%d", cfg.ForwardPorts.Start, cfg.ForwardPorts.End)
+	all := Rules(cfg, "")
+	if prevRange != "" {
+		all = append(all, inputRangeRules(prevRange)...)
+	}
+	out := make([]Rule, 0, len(all))
+	for _, r := range all {
+		if isUDPForwardRangeRule(r, currentRange) || isUDPForwardRangeRule(r, prevRange) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// rangeRuleOwnedByApp 判断换段清理时某条规则是否属于本项目：TCP 端口段有过
+// 无标记的历史版本，形状匹配即可认领；UDP 端口段只有本轮起的带注释版本，
+// 只认 marker/账本，不能误删手工放行。
+func rangeRuleOwnedByApp(r Rule, portRange string) bool {
+	for _, old := range inputRangeRules(portRange) {
+		marked := Rule{Chain: old.Chain, Args: append(append([]string(nil), old.Args...),
+			"-m", "comment", "--comment", "AntAppLink")}
+		if sameRule(r, marked, false) {
+			return true
+		}
+		if old.Args[1] == "tcp" && sameRule(r, old, false) {
+			return true
+		}
+	}
+	return false
+}
+
 // Rules 产出全部规则。纯函数，不执行任何命令 —— 这样规则内容在任何平台上都能被单测，
 // 而云服上真正生效的定义与测试断言的永远是同一份。
 func Rules(cfg Config, wanIface string) []Rule {
@@ -210,11 +260,10 @@ func Rules(cfg Config, wanIface string) []Rule {
 		// 客户端的 NCSI 探测端点就在网关上（系统探测目标被指到 10.10.0.1:80）。
 		// INPUT 默认 DROP 的机器不放行这条，探针就不可达，客户端会退回旧做法。
 		{Chain: "INPUT", Args: []string{"-i", cfg.Tunnel.Device, "-p", "tcp", "--dport", "80", "-j", "ACCEPT"}},
-
-		// 转发端口段对公网开放：服务端转发器（relay）在本机监听这些端口，
-		// 收到连接立即应答、再经隧道转给节点机。
-		{Chain: "INPUT", Args: []string{"-p", "tcp", "--dport", portRange, "-j", "ACCEPT"}},
 	}
+	// 转发端口段对公网开放：服务端转发器在本机监听这些端口，收到包立即应答、
+	// 再经隧道转给节点机。TCP/UDP 都要放行，UDP 转发在 TCP 模式下也会启动。
+	rules = append(rules, inputRangeRules(portRange)...)
 
 	// mode=udp 时数据包走 UDP，和 TCP 控制连接共用同一个端口号（不同协议，不冲突）。
 	// 少了这条，客户端发出的认证探测包在服务端就被 INPUT 丢掉，UDP 模式永远连不上 ——

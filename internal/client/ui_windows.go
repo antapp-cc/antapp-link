@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
@@ -52,6 +53,11 @@ const (
 	logTrimKeep      = 56000      // 裁剪后保留最近字符数
 )
 
+const (
+	trayRetryInitial = time.Second
+	trayRetryMax     = 30 * time.Second
+)
+
 // 换成独立的托盘库就得处理两个消息循环抢主线程的问题。
 //
 // 窗口布局照用户已经在 Pi 节点机上用惯的那个 OpenVPN 客户端来：
@@ -66,10 +72,6 @@ type UI struct {
 	mw *walk.MainWindow
 	ni *walk.NotifyIcon
 
-	// 托盘菜单里的动态配置区（OpenVPN 式：每个 .antapp 一项，点谁连谁）
-	mImport    *walk.Action
-	cfgActions []*walk.Action
-
 	lblState    *walk.Label
 	lblCfg      *walk.Label
 	lblIP       *walk.Label
@@ -82,14 +84,19 @@ type UI struct {
 	btnUpdate   *walk.PushButton
 	btnHide     *walk.PushButton
 
-	quitting      bool
-	trayHinted    bool
-	trayConnected bool
-	wasOnline     bool
-	hideAt        time.Time
-	logSeq        uint64
-	lastLogReset  uint64
-	done          chan struct{}
+	quitting bool
+	// shutdownComplete 只在 UI 线程读写：Shutdown 返回并准备销毁窗口时置 true。
+	// 在它之前任何 WM_CLOSE（尤其无托盘时用户重复点 X）都必须继续拦住窗口销毁，
+	// 否则 main 会在网络还原完成前 os.Exit。
+	shutdownComplete bool
+	trayHinted       bool
+	trayConnected    bool
+	trayRetryWait    time.Duration
+	wasOnline        bool
+	hideAt           time.Time
+	logSeq           uint64
+	lastLogReset     uint64
+	done             chan struct{}
 	// wantConnected 记录用户是否期望连接。点「断开连接」后置 false，自动重连守护据此
 	// 收手 —— 否则修好「连上又掉没人管」之后会变成「用户点了断开它又自己连回来」。
 	wantConnected atomic.Bool
@@ -144,7 +151,9 @@ func RunUI(app *App, logs *LogBuffer, rootDir string) error {
 		return err
 	}
 	defer close(u.done)
-	defer u.ni.Dispose()
+	defer func() {
+		disposeTrayIcon(u.ni, u.mw.Handle())
+	}()
 
 	u.mw.Run()
 	return nil
@@ -152,8 +161,9 @@ func RunUI(app *App, logs *LogBuffer, rootDir string) error {
 
 // buildUIThenConfirm 按固定顺序完成「界面初始化 → 交接确认」。
 //
-// ready 必须等图标、窗口、托盘都建好之后才写：任何一步失败都会让新版随后退出，
-// 而提前写下的 ready 会让旧进程立刻放手 —— 更新完用户手上就没有能用的客户端了。
+// ready 必须等主窗口建好之后才写：窗口建不起来新版随后会退出，提前写下的 ready
+// 会让旧进程立刻放手。托盘不算启动前提：explorer 忙时 Shell_NotifyIcon 会失败，
+// 主窗口先降级运行并在后台补建托盘。
 // 单独抽出来，是因为真实的 walk 界面在测试里起不来，而顺序本身正是要守住的东西。
 func buildUIThenConfirm(build func() error, confirm func() error, warn func(error)) error {
 	if err := build(); err != nil {
@@ -253,12 +263,20 @@ func (u *UI) build() error {
 		win.SWP_FRAMECHANGED|win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER)
 	u.txtLog.SendMessage(emSetTargetDevice, 0, 1)
 
-	// 关窗口只是收进托盘，不是退出 —— 否则隧道会跟着一起断
+	// 有托盘时关窗口只收进托盘，不退出；没有托盘时没有叫回窗口的入口，
+	// 走完整退出流程（包括先还原网络）。
 	u.mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		if u.quitting {
+			if u.windowCloseBlocked() {
+				*canceled = true
+			}
 			return
 		}
 		*canceled = true
+		if u.ni == nil {
+			u.quit()
+			return
+		}
 		u.mw.Hide()
 		u.hintTray()
 	})
@@ -278,7 +296,13 @@ func (u *UI) build() error {
 	u.txtLog.BoundsChanged().Attach(u.relayoutLog)
 
 	if err := u.buildTray(); err != nil {
-		return err
+		// Windows 启动或 explorer 忙碌时 Shell_NotifyIcon 会失败；等它缓过来是一次
+		// 重试就能解决的事，不该拖死整个界面和隧道。
+		u.app.Log().Warn("创建托盘图标失败，先显示主窗口并自动重试", "err", err)
+		u.btnHide.SetEnabled(false)
+		_ = u.mw.SetTitle("AntApp Link（托盘不可用，关闭窗口将退出）")
+		u.trayRetryWait = trayRetryInitial
+		u.retryTrayLater()
 	}
 
 	// 窗口每次重新显示：滚到最后一行，并把焦点给主按钮。
@@ -396,11 +420,23 @@ func inviteModTime(path string) time.Time {
 }
 
 func (u *UI) buildTray() error {
+	// 上一次 NIM_ADD 成功但后续步骤失败（或 Dispose 失败）会在同一 HWND/UID0
+	// 留下旧注册；直接再 NIM_ADD 会一直失败。每次尝试前先尽力清掉残留。
+	removeOrphanTrayIcon(u.mw.Handle())
 	ni, err := walk.NewNotifyIcon(u.mw)
 	if err != nil {
+		// walk 在 NIM_ADD 成功后若 SETVERSION 或 NewMenu 失败不会自己删除，
+		// 这里补一次 NIM_DELETE，避免残留注册挡住下一次重试。
+		removeOrphanTrayIcon(u.mw.Handle())
 		return fmt.Errorf("创建托盘图标: %w", err)
 	}
-	u.ni = ni
+	installed := false
+	defer func() {
+		if !installed {
+			disposeTrayIcon(ni, u.mw.Handle())
+		}
+	}()
+
 	// 初始就用对状态的图标，避免启动瞬间闪一下；之后由 refresh() 在切换时换。
 	u.trayConnected = u.app.Status().Online
 	if u.trayConnected {
@@ -409,9 +445,10 @@ func (u *UI) buildTray() error {
 		err = ni.SetIcon(u.iconGray)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("设置托盘图标: %w", err)
 	}
 
+	u.ni = ni
 	// 菜单每次右键弹出前全量重建（固定项 + config 文件动态区），
 	// 文件增删改名立即反映到菜单里
 	u.rebuildTrayMenu()
@@ -427,12 +464,94 @@ func (u *UI) buildTray() error {
 		}
 	})
 
-	return ni.SetVisible(true)
+	if err := ni.SetVisible(true); err != nil {
+		u.ni = nil
+		return fmt.Errorf("显示托盘图标: %w", err)
+	}
+	installed = true
+	return nil
+}
+
+// removeOrphanTrayIcon 尽力删除当前主窗口 UID0 可能残留的托盘注册。walk 的
+// NewNotifyIcon 在 NIM_ADD 成功后若 NIM_SETVERSION 或 NewMenu 失败，会直接返回
+// 错误而不发 NIM_DELETE；Dispose 在 NIM_DELETE 失败时也会留下注册。残留不清，
+// 同一 hWnd/uID 的再次 NIM_ADD 会持续失败，自动补建永远起不来。
+func removeOrphanTrayIcon(hwnd win.HWND) {
+	nid := win.NOTIFYICONDATA{HWnd: hwnd, UID: 0}
+	nid.CbSize = uint32(unsafe.Sizeof(nid) - unsafe.Sizeof(win.HICON(0)))
+	win.Shell_NotifyIcon(win.NIM_DELETE, &nid)
+}
+
+// disposeTrayIcon 除了删除托盘注册，还要释放 walk 的 ContextMenu（HMENU 及里面
+// 的 Action 都注册在全局表里）。NotifyIcon.Dispose 只做 NIM_DELETE；反复半失败
+// 只调它会在 USER 句柄/全局 Action 表里持续泄漏。
+func disposeTrayIcon(ni *walk.NotifyIcon, hwnd win.HWND) {
+	if ni == nil {
+		return
+	}
+	if err := ni.Dispose(); err != nil {
+		removeOrphanTrayIcon(hwnd)
+	}
+	if menu := ni.ContextMenu(); menu != nil {
+		menu.Dispose()
+	}
+}
+
+// retryTrayLater 由 UI 线程调用，安排下一次托盘补建。explorer 没就绪时先让主窗口
+// 可用，托盘能挂上再挂。
+func (u *UI) retryTrayLater() {
+	if u.quitting || u.ni != nil {
+		return
+	}
+	time.AfterFunc(u.trayRetryWait, func() {
+		select {
+		case <-u.done:
+			return
+		default:
+		}
+		u.mw.Synchronize(u.retryTray)
+	})
+}
+
+func (u *UI) retryTray() {
+	if u.quitting || u.ni != nil {
+		return
+	}
+	if err := u.buildTray(); err != nil {
+		u.trayRetryWait = nextTrayRetryDelay(u.trayRetryWait)
+		u.retryTrayLater()
+		return
+	}
+	u.trayRetryWait = trayRetryInitial
+	u.btnHide.SetEnabled(true)
+	_ = u.mw.SetTitle("AntApp Link")
+	// 恢复托盘前已经 Online 的会话不要补一次“连上 5 秒自动隐藏”：窗口正被
+	// 用户看着，让下一次 refresh 把它当成刚上线会无故收走。先置 true，离线时
+	// 同一次 refresh 会按实际状态改回 false。
+	u.wasOnline = true
+	u.app.Log().Info("托盘图标已恢复")
+	u.refresh()
+}
+
+// nextTrayRetryDelay 给托盘补建加倍退避并封顶，免得 explorer 长时间不可用时
+// 每秒都往它身上撞。
+func nextTrayRetryDelay(current time.Duration) time.Duration {
+	if current <= 0 {
+		return trayRetryInitial
+	}
+	next := current * 2
+	if next > trayRetryMax {
+		return trayRetryMax
+	}
+	return next
 }
 
 // rebuildTrayMenu 全量重建托盘右键菜单：固定项 + config\*.antapp 动态配置区
 // （OpenVPN 式——两个及以上文件才列出，正在用的显示「断开」，其余显示「连接」）。
 func (u *UI) rebuildTrayMenu() {
+	if u.ni == nil {
+		return
+	}
 	menu := u.ni.ContextMenu()
 	_ = menu.Actions().Clear()
 
@@ -636,6 +755,9 @@ func (u *UI) pickConfig(currentSource string, names []string) (string, bool) {
 }
 
 func (u *UI) refresh() {
+	if u.quitting {
+		return // quit 已经把状态改成“正在退出”，别被每秒刷新覆盖/重新启用按钮
+	}
 	st := u.app.Status()
 	configured := u.app.Configured()
 
@@ -829,13 +951,13 @@ func (u *UI) refresh() {
 
 	// 连上 5 秒后再收进托盘，留出时间让人看清状态；期间又断线就取消，重连重新
 	// 计时。hintTray 自带「只提示一次」，所以气泡只在头一回弹。
-	if st.Online && !u.wasOnline {
+	if u.ni != nil && st.Online && !u.wasOnline {
 		u.hideAt = time.Now().Add(5 * time.Second)
 	}
 	if !st.Online {
 		u.hideAt = time.Time{}
 	}
-	if !u.hideAt.IsZero() && !time.Now().Before(u.hideAt) {
+	if u.ni != nil && !u.hideAt.IsZero() && !time.Now().Before(u.hideAt) {
 		u.hideAt = time.Time{}
 		u.mw.Hide()
 		u.hintTray()
@@ -1095,6 +1217,9 @@ func (u *UI) waitBeforeReconnect(delay time.Duration) bool {
 }
 
 func (u *UI) onHide() {
+	if u.ni == nil {
+		return
+	}
 	u.mw.Hide()
 	u.hintTray()
 }
@@ -1146,7 +1271,7 @@ func (u *UI) onPortTest() {
 // uTimeout 被忽略，试过自己再发一条空 NIF_INFO 去收掉，结果系统把图标状态也
 // 一起改坏、之后干脆不显示了，所以不再干预。
 func (u *UI) hintTray() {
-	if u.trayHinted {
+	if u.ni == nil || u.trayHinted {
 		return
 	}
 	u.trayHinted = true
@@ -1363,78 +1488,6 @@ func (u *UI) resolveFromConfigDir() {
 	}
 }
 
-// rebuildConfigMenu 重建托盘菜单里的动态配置区：config\ 里每个 .antapp 一项。
-// 正在用的显示「断开 xxx」，其余显示「连接 xxx」—— 点谁连谁，和 OpenVPN GUI 一样。
-func (u *UI) rebuildConfigMenu() {
-	actions := u.ni.ContextMenu().Actions()
-	for _, a := range u.cfgActions {
-		actions.Remove(a)
-	}
-	u.cfgActions = nil
-
-	// 只有一个配置文件时「连接 / 断开」主项就够了，不列出文件项（对齐 OpenVPN）
-	files := ListInviteFiles(u.app.RootDir())
-	if len(files) < 2 {
-		return
-	}
-	insertAt := actions.Index(u.mImport)
-	running := u.app.Status().Running
-	current := u.app.CurrentSource()
-	if !running {
-		current = ""
-	}
-
-	for _, name := range files {
-		a := walk.NewAction()
-		name := name
-		if name == current {
-			_ = a.SetText("断开 " + name)
-			a.Triggered().Attach(func() {
-				go func() {
-					_ = u.app.Disconnect()
-					u.mw.Synchronize(u.refresh)
-				}()
-			})
-		} else {
-			_ = a.SetText("连接 " + name)
-			a.Triggered().Attach(func() {
-				if u.adoptBusy {
-					return
-				}
-				u.adoptBusy = true
-				go func() {
-					if u.adoptByName(name) {
-						u.app.Log().Info(fmt.Sprintf("已切换到配置 %s", name))
-					}
-					u.adoptBusy = false
-					u.mw.Synchronize(u.refresh)
-				}()
-			})
-		}
-		if err := actions.Insert(insertAt, a); err != nil {
-			return
-		}
-		insertAt++
-		u.cfgActions = append(u.cfgActions, a)
-	}
-}
-
-// 菜单项只在 config 里存在不同配置时可点；adoptBusy 与自动识别互斥，防两个框并发。
-func (u *UI) onSwitchConfig() {
-	if u.adoptBusy || !HasMultipleInvites(u.app.RootDir()) {
-		return
-	}
-	u.adoptBusy = true
-	defer func() { u.adoptBusy = false }()
-	name, ok := u.pickConfig(u.app.CurrentSource(), ListInviteFiles(u.app.RootDir()))
-	if !ok || name == u.app.CurrentSource() {
-		return
-	}
-	if u.adoptByName(name) {
-		u.app.Log().Info(fmt.Sprintf("已切换到配置 %s", name))
-	}
-}
-
 // onImport 导入连接码：先问来源，再走对应的读取方式。
 //
 // 两条路都得有 —— 服务端 invite 出来的是文件，用户拷到节点机上得能选；
@@ -1596,6 +1649,10 @@ func (u *UI) quit() {
 		return
 	}
 	u.quitting = true
+	u.lblState.SetText("当前状态: 正在退出…")
+	for _, btn := range []*walk.PushButton{u.btnPrimary, u.btnReconn, u.btnPortTest, u.btnUpdate, u.btnHide} {
+		btn.SetEnabled(false)
+	}
 	go func() {
 		// 先把网络还原干净，再关窗口。退出这条路上网络优先于速度：Shutdown 会等
 		// 正在进行的连接/断开收尾，而且还原失败也不再静默放行 —— 否则用户带着
@@ -1606,8 +1663,18 @@ func (u *UI) quit() {
 					"\n\n建议重新打开客户端，让它自愈或手动断开一次。")
 			})
 		}
-		u.mw.Synchronize(func() { u.mw.Close() })
+		u.mw.Synchronize(func() {
+			u.shutdownComplete = true
+			u.mw.Close()
+		})
 	}()
+}
+
+// windowCloseBlocked 只在「已经请求退出、但 Shutdown 还没完成」时为 true。
+// 无托盘时第一次点 X 会立即置 quitting，窗口仍留在屏幕上；用户再点一次不能用
+// quitting 当放行条件，否则会在路由/DNS 还原完成前销毁窗口并让 main 退出。
+func (u *UI) windowCloseBlocked() bool {
+	return u.quitting && !u.shutdownComplete
 }
 
 // disableTabStop 摘掉控件的 WS_TABSTOP，让它不再被 Windows 选作默认焦点。

@@ -64,6 +64,11 @@ func Up(cfg Config, logger *slog.Logger, force bool) error {
 	// 旧规则既不带 marker、也不在账本里，只能靠形状认。只删与本次完全相同的形状
 	// （不忽略 -o），不会波及别的网卡或别的配置。删除失败忽略（规则可能本来就不在）。
 	for _, r := range rules {
+		if isUDPForwardRangeRule(r, currentRange) {
+			// 旧版没有自动铺过 UDP 端口段的无标记规则；同形规则可能是管理员手工
+			// 临时放行，不能先删掉再换成带 marker 的版本。ensureRule 会补我们的。
+			continue
+		}
 		args := append([]string{"-t", TableOrDefault(r.Table), "-D", r.Chain}, r.Args...)
 		_ = iptables(args...)
 	}
@@ -121,10 +126,7 @@ func Down(cfg Config, logger *slog.Logger) error {
 		logger.Warn("防火墙恢复账本损坏，按标记和模板清理", "err", err)
 		ledger = nil
 	}
-	templates := Rules(cfg, "")
-	if prev := readForwardRange(); prev != "" {
-		templates = append(templates, Rule{Chain: "INPUT", Args: []string{"-p", "tcp", "--dport", prev, "-j", "ACCEPT"}})
-	}
+	templates := legacyUnmarkedTemplates(cfg, readForwardRange())
 	var errs []error
 	for _, tc := range [][2]string{{"nat", "PREROUTING"}, {"nat", "POSTROUTING"}, {"filter", "INPUT"}, {"filter", "FORWARD"}, {"mangle", "FORWARD"}} {
 		actual, err := listNetfilterRules(tc[0], tc[1])
@@ -223,11 +225,9 @@ func removeInputRange(portRange string) error {
 	if err != nil {
 		return err
 	}
-	old := Rule{Chain: "INPUT", Args: []string{"-p", "tcp", "--dport", portRange, "-j", "ACCEPT"}}
-	marked := Rule{Chain: old.Chain, Args: append(append([]string(nil), old.Args...), "-m", "comment", "--comment", "AntAppLink")}
 	var errs []error
 	for _, r := range rules {
-		if sameRule(r, old, false) || sameRule(r, marked, false) {
+		if rangeRuleOwnedByApp(r, portRange) {
 			args := append([]string{"-t", "filter", "-D", r.Chain}, r.Args...)
 			if err := iptables(args...); err != nil {
 				errs = append(errs, err)
@@ -278,43 +278,72 @@ func defaultInterface() (string, error) {
 	return "", errors.New("找不到默认出口网卡，云服可能没配默认路由")
 }
 
-// CheckForwardPortsFree 在接管端口段之前确认没有外部程序在监听。
+type listeningSocket struct {
+	port    int
+	process string
+}
+
+// CheckForwardPortsFree 在接管端口段之前确认没有外部程序在监听 TCP 或 UDP。
 //
 // 本守护进程自己的转发器监听不算占用（升级场景下旧进程还持着端口）；
 // 外部程序（典型是现网还在跑的 rinetd）占用会导致外部流量被它抢答、
 // 节点机收不到 —— 老节点看起来「突然连不上」却没有任何报错。所以这里必须显式拦一下。
+// UDP 端口同样要查：UDP 转发器总是会监听端口段，防火墙放行后，被第三方占用的
+// UDP 口会既转发不了，又借我们的 INPUT 规则暴露出去。
 func CheckForwardPortsFree(cfg Config) error {
-	ports, err := listeningPorts()
+	sockets, err := listeningPorts()
 	if err != nil {
 		// 拿不到监听列表不该阻止启动，只在日志层说明
 		return nil
 	}
-	var busy []int
-	for p := cfg.ForwardPorts.Start; p <= cfg.ForwardPorts.End; p++ {
-		proc := ports[p]
-		if proc != "" && proc != daemonProcessName {
-			busy = append(busy, p)
-		}
-	}
+	busy := busyForwardPorts(sockets, cfg.ForwardPorts.Start, cfg.ForwardPorts.End)
 	if len(busy) > 0 {
-		return fmt.Errorf("转发端口 %v 已被外部程序占用（通常是现网还在跑的 rinetd）。"+
+		return fmt.Errorf("转发端口 %v 已被外部程序占用（TCP 或 UDP，通常是现网还在跑的 rinetd）。"+
 			"转发器将无法监听这些端口，外部流量进不了隧道；"+
 			"迁移时请先停掉占用方，或先用另一段端口验证", busy)
 	}
 	return nil
 }
 
-// listeningPorts 返回当前 LISTEN 的 TCP 端口 → 监听进程名（需要 root；
-// 拿不到进程名的行忽略）。
-func listeningPorts() (map[int]string, error) {
-	out, err := exec.Command("ss", "-lntpH").Output()
+func busyForwardPorts(sockets []listeningSocket, start, end int) []int {
+	busySet := make(map[int]bool)
+	for _, s := range sockets {
+		if s.port < start || s.port > end || s.process == "" || s.process == daemonProcessName {
+			continue
+		}
+		busySet[s.port] = true
+	}
+	var busy []int
+	for p := start; p <= end; p++ {
+		if busySet[p] {
+			busy = append(busy, p)
+		}
+	}
+	return busy
+}
+
+// listeningPorts 返回当前监听的 TCP/UDP 端口及进程名（需要 root；拿不到进程名的
+// 行保留空进程名，由调用方忽略）。
+func listeningPorts() ([]listeningSocket, error) {
+	tcpOut, err := exec.Command("ss", "-lntpH").Output()
 	if err != nil {
 		return nil, err
 	}
-	ports := make(map[int]string)
-	for _, line := range strings.Split(string(out), "\n") {
+	udpOut, err := exec.Command("ss", "-lnupH").Output()
+	if err != nil {
+		return nil, err
+	}
+	sockets := parseListeningPorts(string(tcpOut))
+	return append(sockets, parseListeningPorts(string(udpOut))...), nil
+}
+
+// parseListeningPorts 解析 `ss -lntpH` / `ss -lnupH` 的无表头输出。TCP 状态是
+// LISTEN，UDP 绑定是 UNCONN；两者本地地址都在第 4 列。
+func parseListeningPorts(out string) []listeningSocket {
+	var sockets []listeningSocket
+	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[0] != "LISTEN" {
+		if len(fields) < 4 || (fields[0] != "LISTEN" && fields[0] != "UNCONN") {
 			continue
 		}
 		_, portStr, err := net.SplitHostPort(fields[3])
@@ -325,9 +354,9 @@ func listeningPorts() (map[int]string, error) {
 		if err != nil {
 			continue
 		}
-		ports[p] = listenerProcess(line)
+		sockets = append(sockets, listeningSocket{port: p, process: listenerProcess(line)})
 	}
-	return ports, nil
+	return sockets
 }
 
 // listenerProcess 从 ss -p 的 users 字段里取监听进程名（可能为空）。

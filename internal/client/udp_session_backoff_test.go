@@ -65,7 +65,7 @@ func TestSessionUDPFailureDoesNotCountAsConnected(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	connected, err := tun.session(ctx)
+	connected, _, err := tun.session(ctx)
 	if err == nil || !strings.Contains(err.Error(), "UDP") || !strings.Contains(err.Error(), "不回退 TCP") {
 		t.Fatalf("期望 UDP 通道失败的错误，实际 %v", err)
 	}

@@ -26,6 +26,44 @@ func TestNextReconnectDelayCapsAtFiveMinutes(t *testing.T) {
 	}
 }
 
+func TestNextTrayRetryDelayBacksOffAndCaps(t *testing.T) {
+	cases := []struct {
+		current time.Duration
+		want    time.Duration
+	}{
+		{0, time.Second},
+		{time.Second, 2 * time.Second},
+		{16 * time.Second, 30 * time.Second},
+		{30 * time.Second, 30 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := nextTrayRetryDelay(tc.current); got != tc.want {
+			t.Errorf("nextTrayRetryDelay(%v) = %v, want %v", tc.current, got, tc.want)
+		}
+	}
+}
+
+// 托盘缺席期间（explorer 启动中、忙碌或重启），隐藏/关闭等入口不能直接解引用
+// u.ni，否则客户端会从「托盘没起来」变成崩溃退出。
+func TestTrayActionsAreNoopsWithoutTray(t *testing.T) {
+	u := &UI{}
+	u.onHide()
+	u.hintTray()
+	u.rebuildTrayMenu()
+}
+
+func TestWindowCloseBlockedUntilShutdownCompletes(t *testing.T) {
+	if (&UI{}).windowCloseBlocked() {
+		t.Fatal("正常运行时不该拦窗口关闭")
+	}
+	if !(&UI{quitting: true}).windowCloseBlocked() {
+		t.Fatal("已请求退出但 Shutdown 未完成时，重复的点 X 必须继续被拦住")
+	}
+	if (&UI{quitting: true, shutdownComplete: true}).windowCloseBlocked() {
+		t.Fatal("Shutdown 完成后应允许销毁窗口")
+	}
+}
+
 // 打开目录会真的弹一个资源管理器窗口，所以默认跳过。
 // 需要人工确认时：$env:ANTAPP_TEST_OPEN='1'; go test ./internal/client/ -run OpenInExplorer -v
 func TestOpenInExplorer(t *testing.T) {
@@ -42,7 +80,7 @@ func TestOpenInExplorer(t *testing.T) {
 // 界面没建起来就不能写 ready：旧进程会据此退出，而新版随后也会因为没有窗口而退出，
 // 更新完用户手上一个能用的客户端都没有。
 func TestBuildUIThenConfirmSkipsConfirmOnBuildFailure(t *testing.T) {
-	buildErr := errors.New("创建托盘图标失败")
+	buildErr := errors.New("创建主窗口失败")
 	var order []string
 	err := buildUIThenConfirm(
 		func() error { order = append(order, "build"); return buildErr },
@@ -57,7 +95,7 @@ func TestBuildUIThenConfirmSkipsConfirmOnBuildFailure(t *testing.T) {
 	}
 }
 
-// ready 必须等图标、窗口、托盘都建好之后才写。
+// ready 必须等主窗口建好之后才写；托盘认领失败会降级重试，不是 build 的致命错误。
 func TestBuildUIThenConfirmWritesReadyAfterUI(t *testing.T) {
 	var order []string
 	err := buildUIThenConfirm(

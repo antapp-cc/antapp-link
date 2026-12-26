@@ -184,7 +184,7 @@ func startPortRelay(ctx context.Context, cfg Config, log *slog.Logger, tunnelUp 
 }
 
 // handleRelayConn 双向搬运一条转发连接。任一方向出错即整条关闭。
-func handleRelayConn(conn net.Conn, target string, log *slog.Logger) {
+func handleRelayConn(conn *relayConn, target string, log *slog.Logger) {
 	defer conn.Close()
 	// 6 秒：目标是隧道内的跨境直连地址，Linux 的 SYN 重传是 1s/3s/7s，而这条链路
 	// 实测有 30% 级别丢包 —— 3 秒只容得下第二个 SYN，约 9% 的转发连接会被误判失败。
@@ -195,6 +195,9 @@ func handleRelayConn(conn net.Conn, target string, log *slog.Logger) {
 		return
 	}
 	defer upstream.Close()
+	if !conn.setUpstream(upstream) {
+		return // sweep/stop 在拨号期间已经关闭这条连接
+	}
 
 	done := make(chan struct{}, 2)
 	go func() {

@@ -22,6 +22,7 @@ import (
 const (
 	udpKeepaliveInterval = 15 * time.Second
 	udpDeadAfter         = 45 * time.Second
+	udpProbeTimeout      = 6 * time.Second
 )
 
 // udpChannel 是客户端侧的 UDP 数据通道。
@@ -117,7 +118,7 @@ func startUDPChannel(ctx context.Context, inv pki.Invite, state tls.ConnectionSt
 	// 发一个保活包，等服务端回一个空的加密包（readLoop 收到空负载会回 ACK）。
 	// 收不到就判定这条通道不可用，并且不会退回 TCP —— 调用方拿到错误后直接让这次连接失败。
 	// UDP 模式下偷偷改用 TCP 会把「端口没放行」伪装成一切正常，让故障无法定位。
-	if perr := c.probe(ctx, 5*time.Second); perr != nil {
+	if perr := c.probe(ctx, udpProbeTimeout); perr != nil {
 		c.close()
 		return nil, fmt.Errorf("UDP 通道验证失败: %w", perr)
 	}
@@ -128,16 +129,18 @@ func startUDPChannel(ctx context.Context, inv pki.Invite, state tls.ConnectionSt
 //
 // 只发一次的实测问题：家宽 NAT 映射刚建立、或服务端还没处理完 UDPPort 登记时，
 // 第一个包就丢了，客户端却立刻判整条 UDP 通道不可用。keepalive 是 15 秒一轮，
-// 覆盖不到这 5 秒的探测窗口 —— 一次普通丢包就够让这次连接失败。
+// 覆盖不到这段探测窗口 —— 一次普通丢包就够让这次连接失败。
 //
-// 250ms/750ms/1500ms 三档：前两档覆盖「包到了、服务端还没认人」这个窗口，最后一档
-// 再扛一次路径丢包。总预算仍是 5 秒，端口真没放行时不会拖得更久。
+// 250ms/750ms/1500ms 覆盖开局丢包，后面两档继续覆盖「UDPPort 帧被 TCP 重传拖到
+// 几秒后才登记」的窗口；最后一档 4.5 秒发出，6 秒总预算还留 1.5 秒收回包。
 //
 // var 而不是 const：测试把节奏压到毫秒级。
 var udpProbeRetryAt = []time.Duration{
 	250 * time.Millisecond,
 	750 * time.Millisecond,
 	1500 * time.Millisecond,
+	3000 * time.Millisecond,
+	4500 * time.Millisecond,
 }
 
 // probe 确认 UDP 双向都通：在总预算内发几次认证空包，等服务端的加密回包。

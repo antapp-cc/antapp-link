@@ -100,6 +100,74 @@ func TestUDPProbeRetriesUntilAuthenticatedReply(t *testing.T) {
 	}
 }
 
+// 端口登记可能被 TCP 重传拖到 1.5 秒之后；重发不能到 1.5 秒就停、剩下大半段干等。
+// 用「前 4 个认证包被丢弃、第 5 个才回」模拟慢登记，不依赖墙钟调度的毫秒差。
+func TestUDPProbeRetriesAfterSlowRegistration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, srv, srvRecv, srvSend := newLoopbackUDPSession(t, ctx)
+
+	var got atomic.Int32
+	go func() {
+		buf := make([]byte, proto.MaxUDPPacket)
+		for {
+			n, from, err := srv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if _, err := srvRecv.Open(buf[:n]); err != nil {
+				continue
+			}
+			if got.Add(1) < 5 {
+				continue // 服务端还没处理完 UDPPort 登记，前 4 个包被当未知来源丢掉
+			}
+			_, _ = srv.WriteToUDP(srvSend.Seal(nil), from)
+		}
+	}()
+
+	if err := c.probe(context.Background(), udpProbeTimeout); err != nil {
+		t.Fatalf("前 4 个探测被丢后没有继续重发，实际 %v（收到 %d 个包）",
+			err, got.Load())
+	}
+	if n := got.Load(); n < 5 {
+		t.Fatalf("服务端只收到 %d 个认证探测包，期望至少 5 个（1.5 秒后还应继续重发）", n)
+	}
+}
+
+// 最后一档 4.5s 发出后仍要有足够的回包窗口：服务端收到第 6 个认证包后故意
+// 延迟 800ms 才回，旧的 5s 总预算会失败，6s 预算能成功。
+func TestUDPProbeLastRetryHasReplyWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, srv, srvRecv, srvSend := newLoopbackUDPSession(t, ctx)
+
+	var probes atomic.Int32
+	go func() {
+		buf := make([]byte, proto.MaxUDPPacket)
+		for {
+			n, from, err := srv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if _, err := srvRecv.Open(buf[:n]); err != nil {
+				continue
+			}
+			if got := probes.Add(1); got < 6 {
+				continue
+			}
+			time.Sleep(800 * time.Millisecond)
+			_, _ = srv.WriteToUDP(srvSend.Seal(nil), from)
+		}
+	}()
+
+	if err := c.probe(context.Background(), udpProbeTimeout); err != nil {
+		t.Fatalf("最后一档探测的回包延迟 800ms 就失败：总预算没有留够回包窗口，实际 %v", err)
+	}
+	if probes.Load() < 6 {
+		t.Fatalf("服务端只收到 %d 个认证探测包，期望第 6 个（4.5s 档）也能发出", probes.Load())
+	}
+}
+
 // 只有通过认证（GCM 标签校验）的回包才能让探测成功。
 // 随便一个 UDP 输入就能刷亮健康状态的话，「端口放行但密钥不对」会被伪装成正常。
 func TestUDPProbeIgnoresUnauthenticatedInput(t *testing.T) {

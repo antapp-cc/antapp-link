@@ -47,6 +47,10 @@ type udpForward struct {
 	port     int
 	log      *slog.Logger
 	tunnelUp func() bool
+	// idleTimeout / sweepEvery 在构造时从包级默认值快照，按实例固定。测试改字段
+	// 不需要碰全局变量，也不会和上一个测试迟到的 sweepLoop 抢读。
+	idleTimeout time.Duration
+	sweepEvery  time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*udpForwardSession
@@ -109,12 +113,14 @@ func newUDPForward(listenPort, targetPort int, targetIP net.IP, log *slog.Logger
 		return nil, err
 	}
 	return &udpForward{
-		listen:   conn,
-		target:   &net.UDPAddr{IP: targetIP, Port: targetPort},
-		port:     listenPort,
-		log:      log,
-		tunnelUp: tunnelUp,
-		sessions: make(map[string]*udpForwardSession),
+		listen:      conn,
+		target:      &net.UDPAddr{IP: targetIP, Port: targetPort},
+		port:        listenPort,
+		log:         log,
+		tunnelUp:    tunnelUp,
+		idleTimeout: udpForwardIdleTimeout,
+		sweepEvery:  udpForwardSweepEvery,
+		sessions:    make(map[string]*udpForwardSession),
 	}, nil
 }
 
@@ -231,9 +237,15 @@ func (f *udpForward) sessionReadLoop(key string, sess *udpForwardSession) {
 	defer putUDPForwardBuf(bufp)
 	buf := *bufp
 	for {
-		_ = sess.conn.SetReadDeadline(time.Now().Add(udpForwardIdleTimeout))
+		_ = sess.conn.SetReadDeadline(time.Now().Add(f.idleTimeout))
 		n, err := sess.conn.Read(buf)
 		if err != nil {
+			// 读超时只说明这轮 Read 等了这么久，不代表会话静默：外部仍可能在持续
+			// 发单向流（dispatch 已刷新 last）。按真正的最后活跃时间判断，否则活跃
+			// 会话会被每 60 秒误删、换源端口，节点机侧的状态也跟着丢。
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && sess.idleFor(time.Now()) < f.idleTimeout {
+				continue
+			}
 			f.removeSession(key, sess)
 			return
 		}
@@ -251,17 +263,17 @@ func (f *udpForward) sessionReadLoop(key string, sess *udpForwardSession) {
 }
 
 func (f *udpForward) sweepLoop(ctx context.Context) {
-	t := time.NewTicker(udpForwardSweepEvery)
+	t := time.NewTicker(f.sweepEvery)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			now := time.Now().UnixNano()
+			now := time.Now()
 			f.mu.Lock()
 			for key, sess := range f.sessions {
-				if now-sess.last.Load() > int64(udpForwardIdleTimeout) {
+				if sess.idleFor(now) > f.idleTimeout {
 					delete(f.sessions, key)
 					sess.conn.Close()
 				}
@@ -300,3 +312,7 @@ func (f *udpForward) close() {
 }
 
 func (s *udpForwardSession) touch() { s.last.Store(time.Now().UnixNano()) }
+
+func (s *udpForwardSession) idleFor(now time.Time) time.Duration {
+	return now.Sub(time.Unix(0, s.last.Load()))
+}

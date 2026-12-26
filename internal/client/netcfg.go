@@ -153,18 +153,30 @@ type Snapshot struct {
 
 	// NCSIProbeArmed / NCSIProbeOrig 记录接管前 Windows 的 NCSI 主动探测状态。
 	//
-	// Armed 在 Capture 阶段就置位（不是 Apply 时）：快照先落盘再改网络，Apply 里
-	// 再写就跑在落盘之后了，崩溃自愈读到的快照会是「没改过」，于是关掉的探测永远
-	// 不会被恢复。Orig 为 nil 表示原本没有这个值（还原时删除），非 nil 是原值。
+	// Armed 在 Capture 阶段就置位：快照先落盘再改网络，之后连接前会临时把
+	// EnableActiveProbing 置 1（许多电脑原本是 0），崩溃自愈要靠这份原值恢复。
+	// Orig 为 nil 表示原本没有这个值（还原时删除），非 nil 是原值。
 	NCSIProbeArmed bool    `json:"ncsi_probe_armed,omitempty"`
 	NCSIProbeOrig  *uint32 `json:"ncsi_probe_orig,omitempty"`
 
 	// NCSIProbeHostArmed / NCSIProbeHostOrig 记录接管前 NCSI 的探测目标。
 	//
-	// 接管期间把它指到隧道网关上的自建探针（探测只走隧道，不受跨境链路影响），
+	// 接管前会预置成隧道网关上的自建探针（探测只走隧道，不受跨境链路影响），
 	// 断开时按原值还原。同样在 Capture 阶段置位，理由同 NCSIProbeArmed。
 	NCSIProbeHostArmed bool    `json:"ncsi_probe_host_armed,omitempty"`
 	NCSIProbeHostOrig  *string `json:"ncsi_probe_host_orig,omitempty"`
+
+	// ActiveWebProbePath / Content 和 DNS 探测 Host / Content 也一起快照：
+	// 有些电脑被别的工具改过这些值，只改 Host 会让 NCSI 请求到我们的探针却
+	// 因路径/内容不匹配继续判「无 Internet」。所有值断开时都要还原。
+	NCSIWebPathArmed    bool    `json:"ncsi_web_path_armed,omitempty"`
+	NCSIWebPathOrig     *string `json:"ncsi_web_path_orig,omitempty"`
+	NCSIWebContentArmed bool    `json:"ncsi_web_content_armed,omitempty"`
+	NCSIWebContentOrig  *string `json:"ncsi_web_content_orig,omitempty"`
+	NCSIDNSHostArmed    bool    `json:"ncsi_dns_host_armed,omitempty"`
+	NCSIDNSHostOrig     *string `json:"ncsi_dns_host_orig,omitempty"`
+	NCSIDNSContentArmed bool    `json:"ncsi_dns_content_armed,omitempty"`
+	NCSIDNSContentOrig  *string `json:"ncsi_dns_content_orig,omitempty"`
 }
 
 // restoreSnapshots 按旧现场到当前现场恢复；任何一份失败都保留完整磁盘账本供幂等重试。
@@ -789,6 +801,14 @@ func inheritNCSI(dst *Snapshot, src Snapshot) {
 	dst.NCSIProbeOrig = src.NCSIProbeOrig
 	dst.NCSIProbeHostArmed = src.NCSIProbeHostArmed
 	dst.NCSIProbeHostOrig = src.NCSIProbeHostOrig
+	dst.NCSIWebPathArmed = src.NCSIWebPathArmed
+	dst.NCSIWebPathOrig = src.NCSIWebPathOrig
+	dst.NCSIWebContentArmed = src.NCSIWebContentArmed
+	dst.NCSIWebContentOrig = src.NCSIWebContentOrig
+	dst.NCSIDNSHostArmed = src.NCSIDNSHostArmed
+	dst.NCSIDNSHostOrig = src.NCSIDNSHostOrig
+	dst.NCSIDNSContentArmed = src.NCSIDNSContentArmed
+	dst.NCSIDNSContentOrig = src.NCSIDNSContentOrig
 }
 
 // newSnapshot 组装快照。
@@ -807,16 +827,8 @@ func newSnapshot(gateway string, ifIndex int, serverNextHop, serverIP string,
 		TunnelGateway:  cfg.Gateway,
 		ServerIP:       serverIP,
 	}
-	// 趁网络还没被改动，记下系统探测开关的原值：Apply 会关掉它，还原（含崩溃后
-	// 自愈）时要照着这个恢复。读不到就不动它，宁可不关也不留下擦不掉的痕迹。
-	if origin, ok := readNCSIProbeOrigin(); ok {
-		s.NCSIProbeArmed = true
-		s.NCSIProbeOrig = origin
-	}
-	// 探测目标同理：接管期间改成隧道网关，断开时要还原。
-	if origin, ok := readNCSIProbeHostOrigin(); ok {
-		s.NCSIProbeHostArmed = true
-		s.NCSIProbeHostOrig = origin
-	}
+	// 趁网络还没被改动，记下 NCSI 各探测参数的原值：连接期间会改成隧道网关探针，
+	// 断开（含崩溃后自愈）时逐一还原。读不到的值不写，避免留下擦不掉的改动。
+	captureNCSIProbeSettings(&s)
 	return s
 }

@@ -755,11 +755,23 @@ func TestApplyNRPTFallsBackToTunnelDNS(t *testing.T) {
 func TestInheritNCSI(t *testing.T) {
 	origin := "www.msftconnecttest.com"
 	origProbe := uint32(1)
+	pathOrigin := "connecttest.txt"
+	contentOrigin := "Microsoft Connect Test"
+	dnsHostOrigin := "dns.msftncsi.com"
+	dnsContentOrigin := "131.107.255.255"
 	src := testSnapshot()
 	src.NCSIProbeArmed = true
 	src.NCSIProbeOrig = &origProbe
 	src.NCSIProbeHostArmed = true
 	src.NCSIProbeHostOrig = &origin
+	src.NCSIWebPathArmed = true
+	src.NCSIWebPathOrig = &pathOrigin
+	src.NCSIWebContentArmed = true
+	src.NCSIWebContentOrig = &contentOrigin
+	src.NCSIDNSHostArmed = true
+	src.NCSIDNSHostOrig = &dnsHostOrigin
+	src.NCSIDNSContentArmed = true
+	src.NCSIDNSContentOrig = &dnsContentOrigin
 
 	dst := testSnapshot()
 	inheritNCSI(&dst, src)
@@ -769,5 +781,11 @@ func TestInheritNCSI(t *testing.T) {
 	}
 	if !dst.NCSIProbeHostArmed || dst.NCSIProbeHostOrig == nil || *dst.NCSIProbeHostOrig != origin {
 		t.Errorf("NCSIProbeHost 字段没继承: %+v", dst.NCSIProbeHostOrig)
+	}
+	if !dst.NCSIWebPathArmed || dst.NCSIWebPathOrig == nil || *dst.NCSIWebPathOrig != pathOrigin ||
+		!dst.NCSIWebContentArmed || dst.NCSIWebContentOrig == nil || *dst.NCSIWebContentOrig != contentOrigin ||
+		!dst.NCSIDNSHostArmed || dst.NCSIDNSHostOrig == nil || *dst.NCSIDNSHostOrig != dnsHostOrigin ||
+		!dst.NCSIDNSContentArmed || dst.NCSIDNSContentOrig == nil || *dst.NCSIDNSContentOrig != dnsContentOrigin {
+		t.Errorf("NCSI 路径/内容/DNS 原值没继承: %+v", dst)
 	}
 }

@@ -20,6 +20,14 @@ func TestNCSIProbeHandler(t *testing.T) {
 		t.Errorf("body = %q，期望 %q", body, ncsiProbeBody)
 	}
 
+	// Windows 10 1607 之前的默认路径和期望内容不同；保留兼容入口，避免旧系统
+	// 只改 Host 时请求到 404 反而被继续判成「无 Internet」。
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ncsiLegacyProbePath, nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != ncsiLegacyProbeBody {
+		t.Errorf("legacy path status=%d body=%q，期望 200 + %q", rec.Code, rec.Body.String(), ncsiLegacyProbeBody)
+	}
+
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/other", nil))
 	if rec.Code != http.StatusNotFound {

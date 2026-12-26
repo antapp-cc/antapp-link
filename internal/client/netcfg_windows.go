@@ -665,12 +665,12 @@ func restoreSnapshot(s Snapshot, cfg NetConfig) error {
 	// 下一次还原重试，这里不能再无条件清空。
 	flushResolverCache()
 
-	// 探测目标最后还原：此时 DNS 与路由已经回到物理网卡，NCSI 立刻发起的新一轮
+	// 探测参数最后还原：此时 DNS 与路由已经回到物理网卡，NCSI 立刻发起的新一轮
 	// 探测能直接成功；反过来（先还原探测再还 DNS）会探测到已拆掉的隧道网关。
-	if s.NCSIProbeHostArmed {
-		fail(restoreNCSIProbeHost(s.NCSIProbeHostOrig))
+	if err := restoreNCSIProbeSettings(s); err != nil {
+		fail(err)
 	}
-	// 旧快照里可能记着「接管期间关掉主动探测」，同样在最后还原。
+	// 主动探测开关也最后恢复（旧快照可能记着接管期间关过它）。
 	if s.NCSIProbeArmed {
 		fail(restoreNCSIProbe(s.NCSIProbeOrig))
 	}

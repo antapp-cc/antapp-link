@@ -109,8 +109,11 @@ type sessionWatcher struct {
 	// update 把迁移后的现场写回 App，让断开还原时用的是最新状态。
 	// 返回错误表示落盘失败 —— 那时不能把这次迁移当成已提交。
 	update func(Snapshot) error
-	// kick 唤醒隧道重连
+	// kick 唤醒正在退避的重连循环，不会打断活着的会话。
 	kick func()
+	// reconnect 只在迁移完整提交后调用：旧出口的会话已不可用，立刻换新路径重拨。
+	// 不能拿 kick 兼任：迁移待办每 5 秒重试时也会 kick，反复关会话会让连接永远稳不住。
+	reconnect func()
 
 	mu      sync.Mutex
 	snap    Snapshot   // 当前生效的接管现场（迁移时更新）
@@ -137,21 +140,22 @@ type sessionWatcher struct {
 // startSessionWatcher 注册网络变化回调并开始守护。注册回调只挂 /0 前缀过滤，
 // 我们自己写的路由（/1、/32、国内分流）不会触发事件风暴。
 func startSessionWatcher(ctx context.Context, snap Snapshot, cfg NetConfig,
-	update func(Snapshot) error, kick func(),
+	update func(Snapshot) error, kick func(), reconnect func(),
 ) (*sessionWatcher, error) {
 	srv, err := resolveIPv4(cfg.ServerIP)
 	if err != nil {
 		return nil, err
 	}
 	w := &sessionWatcher{
-		cfg:    cfg,
-		srv:    srv,
-		update: update,
-		kick:   kick,
-		snap:   snap,
-		events: make(chan struct{}, 1),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		cfg:       cfg,
+		srv:       srv,
+		update:    update,
+		kick:      kick,
+		reconnect: reconnect,
+		snap:      snap,
+		events:    make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	if gw, err := netip.ParseAddr(snap.DefaultGateway); err == nil {
 		w.lastGw = gw
@@ -254,6 +258,20 @@ func (w *sessionWatcher) loop(ctx context.Context) {
 // 出口判定与迁移全程排除隧道接口自己 —— 我们写的 0.0.0.0/1 路由
 // 在前缀包含意义上也「通向 0.0.0.0」，不排除就会把隧道当出口。
 func (w *sessionWatcher) reconcile() {
+	committed := false
+	// 成功提交后等 w.mu / netTxnMu 都释放再通知：ReconnectNow 会取消在途建连，
+	// 不能在持有网络事务锁时做可能阻塞的收尾工作。pending 补齐提交也走这里。
+	defer func() {
+		if !committed {
+			return
+		}
+		if w.reconnect != nil {
+			w.reconnect()
+		} else if w.kick != nil {
+			w.kick()
+		}
+	}()
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -372,6 +390,7 @@ func (w *sessionWatcher) reconcile() {
 		w.lastGw = gw.Unmap()
 		w.lastIdx = ifIndex
 		logf("上次迁移的现场已补齐并写入磁盘")
+		committed = true
 		return
 	}
 
@@ -553,9 +572,7 @@ func (w *sessionWatcher) reconcile() {
 	w.snap = snap
 	w.lastGw = gw.Unmap()
 	w.lastIdx = ifIndex
-	if w.kick != nil {
-		w.kick()
-	}
+	committed = true
 	logf("网络出口变化，已迁移到 %s（网关 %s）%s",
 		newDef.Name, gw, migrationNote(failed))
 }

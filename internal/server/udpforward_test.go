@@ -62,3 +62,72 @@ func TestUDPForwardEcho(t *testing.T) {
 		t.Fatalf("回包不一致: %q", buf[:n])
 	}
 }
+
+// 会话是否空闲要看「最后一次有包」而不是「最后一次 Read 开始等了多久」：
+// 单向 UDP 流持续在发、目标暂时不回包时，不能每 60 秒把会话和源端口重建一次。
+func TestUDPForwardKeepsActiveOneWaySession(t *testing.T) {
+	target, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("目标监听: %v", err)
+	}
+	defer target.Close()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			if _, _, err := target.ReadFromUDP(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	f, err := newUDPForward(0, target.LocalAddr().(*net.UDPAddr).Port, net.IPv4(127, 0, 0, 1),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), func() bool { return true })
+	if err != nil {
+		t.Fatalf("newUDPForward: %v", err)
+	}
+	f.idleTimeout, f.sweepEvery = 200*time.Millisecond, 30*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.run(ctx)
+	defer f.close()
+
+	client, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1),
+		Port: f.listen.LocalAddr().(*net.UDPAddr).Port})
+	if err != nil {
+		t.Fatalf("client dial: %v", err)
+	}
+	defer client.Close()
+
+	session := func() *udpForwardSession {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, s := range f.sessions {
+			return s
+		}
+		return nil
+	}
+
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	var first *udpForwardSession
+	deadline := time.Now().Add(time.Second)
+	for first == nil && time.Now().Before(deadline) {
+		first = session()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if first == nil {
+		t.Fatal("首个包后应建立 UDP 转发会话")
+	}
+
+	// 每 50ms 一包，持续 600ms（3 倍空闲阈值）；目标只收不回，但会话一直活跃。
+	for i := 0; i < 12; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if _, err := client.Write([]byte("keep-sending")); err != nil {
+			t.Fatalf("client write %d: %v", i, err)
+		}
+		if got := session(); got != first {
+			t.Fatal("持续有外部流量的单向 UDP 会话被读超时误删并重建了")
+		}
+	}
+}

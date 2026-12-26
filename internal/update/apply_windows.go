@@ -20,9 +20,10 @@ var applyWaitReady = 15 * time.Second
 
 // applyPostReadyGrace 是拿到 ready 之后继续盯着新进程的时间。
 //
-// ready 只能证明界面和托盘建起来了，证明不了它站得住。新版确认后立刻退出时，
-// 旧进程如果马上跟着走，就再没有人能恢复现场；多盯这一小会儿，它还在才真的放手。
-// 代价是旧窗口要多留这么久（新版窗口此时已经出现），所以别拉长到用户能察觉。
+// ready 只证明主窗口和核心界面已经建起来（托盘创建失败会降级重试，不阻塞启动），
+// 证明不了它站得住。新版确认后立刻退出时，旧进程如果马上跟着走，就再没有人能恢复
+// 现场；多盯这一小会儿，它还在才真的放手。代价是旧窗口要多留这么久（新版窗口此时
+// 已经出现），所以别拉长到用户能察觉。
 var applyPostReadyGrace = 2 * time.Second
 
 // applyHandoffDir 是交接状态目录。用临时目录而不是安装目录：它是跨进程的短命
@@ -133,8 +134,8 @@ func awaitHandoff(dir string, h *Handoff, newProc *exec.Cmd, self string) error 
 			applyWaitReady, self)
 	}
 
-	// ready 只覆盖「图标、窗口、托盘都建好了」这一刻。新版确认后马上崩掉的话，
-	// 旧进程如果已经走了，就没有任何人能恢复磁盘上的回滚副本。
+	// ready 只覆盖「主窗口和核心界面建好了」这一刻（托盘可后台补建）。新版确认后
+	// 马上崩掉的话，旧进程如果已经走了，就没有任何人能恢复磁盘上的回滚副本。
 	exited, waitErr := waitProcessExit(newProc, applyPostReadyGrace)
 	if !exited {
 		return nil

@@ -15,8 +15,10 @@ import (
 // Windows 11 固定用 HTTP 探测（DNS 只用来解析探测服务器地址），Win10 的 Wi-Fi
 // 接口也始终走 HTTP；两者都要求 200 + "Microsoft Connect Test"。
 const (
-	ncsiProbePath = "/connecttest.txt"
-	ncsiProbeBody = "Microsoft Connect Test"
+	ncsiProbePath       = "/connecttest.txt"
+	ncsiProbeBody       = "Microsoft Connect Test"
+	ncsiLegacyProbePath = "/ncsi.txt"
+	ncsiLegacyProbeBody = "Microsoft NCSI"
 )
 
 // startNCSIProbe 在隧道网关上跑一个极小的 NCSI 探测端点。
@@ -63,6 +65,12 @@ func ncsiProbeHandler() http.Handler {
 	mux.HandleFunc(ncsiProbePath, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, ncsiProbeBody)
+	})
+	// 老 Windows 10（1607 之前）默认仍请求 /ncsi.txt；客户端这次会把路径也一起
+	// 归一，这个别名是给没有同步更新的客户端或旧系统留的兼容入口。
+	mux.HandleFunc(ncsiLegacyProbePath, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, ncsiLegacyProbeBody)
 	})
 	return mux
 }

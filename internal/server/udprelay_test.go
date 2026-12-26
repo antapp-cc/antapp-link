@@ -136,9 +136,9 @@ func TestAllowUDPReplace(t *testing.T) {
 	}
 }
 
-// 新会话登记前必须摘掉同 IP 的旧条目：旧 owner 还活着时 allowUDPReplace 会拒绝
-// 新会话，随后旧会话 detach 删掉旧条目，map 就空了 —— 新会话上行全丢。
-func TestDropOtherSessions(t *testing.T) {
+// 调用方在 Server.mu 下确认了 keep 是 current，其它 owner（哪怕还没被 attach 关掉）
+// 都是被取代的旧条目，必须清掉；keep 自己的条目保留。
+func TestDropOtherSessionsRemovesStaleLiveOwner(t *testing.T) {
 	m := newTestMux()
 	ip := net.IPv4(127, 0, 0, 1)
 	oldOwner := &session{closed: make(chan struct{})}
@@ -149,14 +149,17 @@ func TestDropOtherSessions(t *testing.T) {
 	keep := &session{closed: make(chan struct{})}
 	m.dropOtherSessions(ip, keep)
 	if _, ok := m.sessions[ip.String()]; ok {
-		t.Fatal("不属于 keep 的旧条目应被摘掉")
+		t.Fatal("不属于 keep 的旧条目应被摘掉（包括 owner 尚未关闭的窗口期）")
 	}
+
+	close(oldOwner.closed)
+	close(keep.closed)
 
 	own := &udpSession{owner: keep}
 	own.peer.Store(&net.UDPAddr{IP: ip, Port: 2})
 	m.sessions[ip.String()] = own
 	m.dropOtherSessions(ip, keep)
 	if m.sessions[ip.String()] != own {
-		t.Fatal("keep 自己的条目不该被删")
+		t.Fatal("keep 自己的条目不该被删，哪怕它的 owner 已经收尾")
 	}
 }

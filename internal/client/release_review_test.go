@@ -133,7 +133,7 @@ func testControlAckCancellation(t *testing.T, mode pki.TunnelMode) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	go func() { _, _ = tun.session(ctx); close(done) }()
+	go func() { _, _, _ = tun.session(ctx); close(done) }()
 	select {
 	case <-gotHello:
 	case <-time.After(2 * time.Second):
