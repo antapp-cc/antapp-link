@@ -1070,6 +1070,43 @@ func overPendingBudget(curPending, size, maxBytes int64) bool {
 	return maxBytes > 0 && curPending+size > maxBytes
 }
 
+// trimStaleToFloor 在字节水位被打满时，从队首丢弃积压最久的旧批次，把队列削到低位地板，
+// 给刚进来的新批次让出位置。
+//
+// 为什么不沿用「满队直接丢新包」：
+//   - 内层 TCP 发包端（Pi 区块同步）会一直按自己对链路速率的估算狂发；如果只丢最新包，
+//     老包仍在队头慢慢发、新包不断被丢掉，队列会长时间钉在最高水位（实测 0.4.23 现场
+//     slot_pending_bytes 连续 1 小时贴在 128KiB，隧道内 ping 涨到 600~1200ms）。
+//   - 从队首挤出旧包把队列削到 floor（预算的 1/4 ≈ 32KiB），新包进入的是已经腾空的队列，
+//     平均排队时延从 ~0.6s 降到 ~0.15s；内层各条 TCP 流更早感知拥塞、收敛拥塞窗口。
+//   - 微突发未超 maxBytes 时不触发，一个包都不丢。
+//
+// 返回本次丢弃的批数与总字节数，由调用方统一记账（不在这里逐批 add 计数器）。
+// 调用方必须持有 s.queueMu：入队侧在锁内摘队列不会与入队并发，channel 的每次取出
+// 只会被一个接收者拿到，因此也不会和正在读 channel 的写协程抢同一批数据。
+func trimStaleToFloor(q chan slotBatch, pending *atomic.Int64, size, maxBytes int64) (dropped int, droppedBytes int64) {
+	if maxBytes <= 0 {
+		return 0, 0
+	}
+	floor := maxBytes / 4
+	// 关键：一直挤到「剩余存量 + 本次新包 <= 地板」为止。
+	// 若只挤到「不超 maxBytes」就停，队列下次只多一个包又会立刻触顶，永远贴着满水位。
+	// 若单批 size 本身就大于 floor（极端大单批），会把队列挤到空（len==0）退出；
+	// 此时只要 size 不超过完整预算 maxBytes，外层仍允许它进空队列发送。
+	for pending.Load()+size > floor {
+		select {
+		case old := <-q:
+			n := int64(len(old.data))
+			pending.Add(-n)
+			dropped++
+			droppedBytes += n
+		default:
+			return dropped, droppedBytes
+		}
+	}
+	return dropped, droppedBytes
+}
+
 // enqueue 把一批上行投递给槽 k 的写协程，立即返回。
 //
 // 批缓冲由 pumpFromDevice 复用，投递后马上会被覆盖，所以必须在这里拷一份。
@@ -1116,18 +1153,31 @@ func (s *clientSession) enqueueOn(k int, conn net.Conn, batch []byte) {
 		s.tunnel.Drops.UplinkBytes.Add(int64(len(batch)))
 		return
 	}
-	// 队列满时先返回，不做那次必然被丢掉的复制。
-	//
-	// 拥塞时这条路径每批都要 make 一个 20KB 的切片再扔掉：Pi 节点实测 10 分钟
-	// 丢 8000 批，等于每秒白分配 266KB，白交 GC。len/cap 是近似值（并发下可能
-	// 刚判完又满），所以下面仍保留非阻塞 select 兜底。
-	if len(s.slotTx[k]) >= cap(s.slotTx[k]) ||
-		overPendingBudget(s.slotPendingBytes[k].Load(), int64(len(batch)), slotPendingBytesMax) {
+	// 批数硬上限满了直接丢本批、不做拷贝，保证拥塞路径零分配（有专门的测试钉住）。
+	if len(s.slotTx[k]) >= cap(s.slotTx[k]) {
 		s.tunnel.recordSlotDepth(k, len(s.slotTx[k]))
 		s.tunnel.Drops.SlotQueueFull.Add(1)
 		s.slotQueueDrops[k].Add(1)
 		s.tunnel.Drops.UplinkBytes.Add(int64(len(batch)))
 		return
+	}
+	// 字节水位超限时：从队首挤出旧包把队列削到低位地板（预算 1/4），让新包排在短队列后面。
+	// 被挤掉的批按「队列满」记账（和直接丢新包同属拥塞丢弃口径），drop_stale 仍只表示会话收尾丢弃。
+	if overPendingBudget(s.slotPendingBytes[k].Load(), int64(len(batch)), slotPendingBytesMax) {
+		trimDropped, trimBytes := trimStaleToFloor(s.slotTx[k], &s.slotPendingBytes[k], int64(len(batch)), slotPendingBytesMax)
+		if trimDropped > 0 {
+			s.tunnel.Drops.SlotQueueFull.Add(int64(trimDropped))
+			s.slotQueueDrops[k].Add(int64(trimDropped))
+			s.tunnel.Drops.UplinkBytes.Add(trimBytes)
+		}
+		// 削到地板后仍放不下本批（仅可能出现在单批 size 异常大于地板上限时）：丢本批，不拷贝。
+		if overPendingBudget(s.slotPendingBytes[k].Load(), int64(len(batch)), slotPendingBytesMax) {
+			s.tunnel.recordSlotDepth(k, len(s.slotTx[k]))
+			s.tunnel.Drops.SlotQueueFull.Add(1)
+			s.slotQueueDrops[k].Add(1)
+			s.tunnel.Drops.UplinkBytes.Add(int64(len(batch)))
+			return
+		}
 	}
 	// 批缓冲由 pumpFromDevice 复用，投递后马上会被覆盖，所以必须在这里拷一份。
 	cp := make([]byte, len(batch))

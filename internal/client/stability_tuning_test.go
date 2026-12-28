@@ -77,20 +77,22 @@ func TestEnqueueRespectsPendingBytesBudget(t *testing.T) {
 
 	sess := newClientSession(testTunnel(t), newBlockedConn(), "sid", nil, Ack{Members: 2})
 	batch := make([]byte, 1500)
-	// 4096 预算下 1500 字节可入 2 批（3000），第 3 批（4500）超预算丢弃
+	// 4096 预算、地板 1024：
+	// 第 1 批入队后 1500；第 2 批后 3000（<=4096 不削峰）；
+	// 第 3 批后 4500 > 4096 触发削峰：队首两批全被挤掉（1500+1500=3000 仍未降到 1024），随后第 3 批入队。
 	sess.enqueue(1, batch)
 	sess.enqueue(1, batch)
 	sess.enqueue(1, batch)
 
-	if got := len(sess.slotTx[1]); got != 2 {
-		t.Fatalf("字节水位预算应只放行 2 批，实际入队 %d 批", got)
+	if got := len(sess.slotTx[1]); got != 1 {
+		t.Fatalf("触顶后应挤掉旧批只保留最新批次，队列长度应为 1，实际 %d", got)
 	}
-	if sess.tunnel.Drops.SlotQueueFull.Load() != 1 {
-		t.Fatalf("超字节预算丢批应计入 SlotQueueFull，实际 %d", sess.tunnel.Drops.SlotQueueFull.Load())
+	if sess.tunnel.Drops.SlotQueueFull.Load() != 2 {
+		t.Fatalf("被挤掉的 2 个旧批应计入 SlotQueueFull，实际 %d", sess.tunnel.Drops.SlotQueueFull.Load())
 	}
-	// 未启动写协程消费，字节计数仍由入队路径精确维护
-	if got := sess.slotPendingBytes[1].Load(); got != 3000 {
-		t.Fatalf("在途字节应为 3000，实际 %d", got)
+	// 未启动写协程消费，字节计数必须与队列里真实存的批次完全一致
+	if got := sess.slotPendingBytes[1].Load(); got != 1500 {
+		t.Fatalf("在途字节应与队列实际内容一致（1500），实际 %d", got)
 	}
 	_ = proto.MaxBatchBytes
 }
@@ -218,5 +220,78 @@ func TestGatewayProbeAddr(t *testing.T) {
 	}
 	if _, ok := gatewayProbeAddr("not-an-ip"); ok {
 		t.Fatal("非法网关不应通过校验")
+	}
+}
+
+// 未达字节水位上限的微突发必须一个不丢（保留 128KiB 缓冲吸收突发的本意）。
+func TestEnqueueBurstBelowBudgetDropsNothing(t *testing.T) {
+	oldMax := slotPendingBytesMax
+	t.Cleanup(func() { slotPendingBytesMax = oldMax })
+	slotPendingBytesMax = 128 << 10
+
+	sess := newClientSession(testTunnel(t), newBlockedConn(), "sid", nil, Ack{Members: 2})
+	// 40 批 × 2KiB = 80KiB，远小于 128KiB 预算，不应丢任何一批
+	for i := 0; i < 40; i++ {
+		sess.enqueue(1, make([]byte, 2*1024))
+	}
+	if got := len(sess.slotTx[1]); got != 40 {
+		t.Fatalf("预算内突发应全量入队 40 批，实际 %d", got)
+	}
+	if sess.tunnel.Drops.SlotQueueFull.Load() != 0 {
+		t.Fatalf("预算内突发不应有丢包，实际 %d", sess.tunnel.Drops.SlotQueueFull.Load())
+	}
+}
+
+// 持续超预算时：从队首挤掉最老的批次（而非直接丢新包），把队列维持在低位。
+func TestEnqueueOverBudgetTrimsOldestKeepsNew(t *testing.T) {
+	oldMax := slotPendingBytesMax
+	t.Cleanup(func() { slotPendingBytesMax = oldMax })
+	slotPendingBytesMax = 64 << 10 // 64KiB 预算
+
+	sess := newClientSession(testTunnel(t), newBlockedConn(), "sid", nil, Ack{Members: 2})
+	// 入 9 批带序号 tag 1..9 的 8KiB 批次：前 8 批恰好等于 64KiB 预算（<=不触发），第 9 批超预算触发削峰
+	for i := 0; i < 9; i++ {
+		b := make([]byte, 8*1024)
+		b[0] = byte(i + 1)
+		sess.enqueue(1, b)
+	}
+
+	if got := sess.tunnel.Drops.SlotQueueFull.Load(); got == 0 {
+		t.Fatal("超预算削峰丢掉的旧批次应计入 SlotQueueFull（拥塞口径）")
+	}
+	if got := sess.tunnel.Drops.StaleBatch.Load(); got != 0 {
+		t.Fatalf("拥塞削峰不应污染 drop_stale（会话收尾专用），实际 %d", got)
+	}
+	// 队列中的总字节必须 <= 预算
+	if got := sess.slotPendingBytes[1].Load(); got > slotPendingBytesMax {
+		t.Fatalf("削峰后在途字节 %d 超过预算 %d", got, slotPendingBytesMax)
+	}
+
+	// 把队列全部读出（不启动写协程），验证最老的 tag=1 已被挤掉、最新的 tag=9 被保留
+	seen := map[byte]bool{}
+	for len(sess.slotTx[1]) > 0 {
+		b := <-sess.slotTx[1]
+		seen[b.data[0]] = true
+	}
+	if seen[1] {
+		t.Fatal("队首最老的 tag=1 应已被挤出丢弃")
+	}
+	if !seen[9] {
+		t.Fatal("最新到达的 tag=9 应保留在队列里")
+	}
+}
+
+// 极端情况：单批大小本身就超过字节预算（人为把环境变量调得很小），
+// 挤空队列后仍放不下必须放弃本批、退出循环，不得死循环。
+func TestEnqueueOversizeSingleBatchBeyondBudgetDoesNotLoop(t *testing.T) {
+	oldMax := slotPendingBytesMax
+	t.Cleanup(func() { slotPendingBytesMax = oldMax })
+	slotPendingBytesMax = 4 * 1024
+
+	sess := newClientSession(testTunnel(t), newBlockedConn(), "sid", nil, Ack{Members: 2})
+	sess.enqueue(1, make([]byte, 16*1024))
+	if len(sess.slotTx[1]) != 0 || sess.slotPendingBytes[1].Load() != 0 {
+		t.Fatalf("单批超预算应放弃入队且不改变队列状态：len=%d pending=%d",
+			len(sess.slotTx[1]), sess.slotPendingBytes[1].Load())
 	}
 }
