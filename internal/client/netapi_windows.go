@@ -200,8 +200,47 @@ func adapterDNS(l winipcfg.LUID) []netip.Addr {
 	return v4
 }
 
+// adapterDNS6 读一张网卡当前生效的 IPv6 DNS。
+func adapterDNS6(l winipcfg.LUID) []netip.Addr {
+	addrs, err := l.DNS()
+	if err != nil {
+		return nil
+	}
+	var v6 []netip.Addr
+	for _, a := range addrs {
+		if a.Is6() {
+			v6 = append(v6, a.Unmap())
+		}
+	}
+	return v6
+}
+
 // tcpipIfaceKey 是 Windows 按网卡保存 TCP/IP 配置的注册表位置（键名是网卡 GUID）。
 const tcpipIfaceKey = `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`
+
+// tcpip6IfaceKey 是 IPv6 配置在注册表的位置（静态 DNS 写在 NameServer，
+// DHCPv6 下发的在 Dhcpv6DNSServers）。
+const tcpip6IfaceKey = `SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\`
+
+// dns6WasAuto 判断一张网卡当前的 IPv6 DNS 是 DHCPv6 下发还是用户静态配置。
+func dns6WasAuto(l winipcfg.LUID) (auto bool, ok bool) {
+	guid := luidGUID(l)
+	if guid == "" {
+		return false, false
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, tcpip6IfaceKey+guid, registry.QUERY_VALUE)
+	if err != nil {
+		return false, false
+	}
+	defer k.Close()
+	for _, name := range []string{"NameServer", "ProfileNameServer"} {
+		if v, _, err := k.GetStringValue(name); err == nil && strings.TrimSpace(v) != "" {
+			return false, true
+		}
+	}
+	// Dhcpv6DNSServers 是 REG_MULTI_SZ，静态 NameServer 为空时按自动处理。
+	return true, true
+}
 
 // dnsWasAuto 判断一张网卡当前的 IPv4 DNS 是 DHCP 下发还是静态配置。
 //

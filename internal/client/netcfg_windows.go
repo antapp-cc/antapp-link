@@ -198,6 +198,12 @@ func captureIfaceDNS(a adapterInfo) IfaceDNS {
 	if auto, ok := dnsWasAuto(a.LUID); ok {
 		rec.DNSAuto = &auto
 	}
+	for _, d := range adapterDNS6(a.LUID) {
+		rec.DNS6 = append(rec.DNS6, d.String())
+	}
+	if auto, ok := dns6WasAuto(a.LUID); ok {
+		rec.DNS6Auto = &auto
+	}
 	return rec
 }
 
@@ -463,7 +469,13 @@ func (s *Snapshot) applyOnce(cfg NetConfig) error {
 	return nil
 }
 
-// setAdapterDNS 把一张网卡的 IPv4 DNS 指到给定的服务器（原生 dnsapi 调用）。
+// setAdapterDNS 把一张网卡的 DNS 指到给定的服务器（原生 dnsapi 调用）：
+// IPv4 写成 servers，IPv6 按 clientDNS6 规则一并写成静态值（公网 IPv4 搭配阿里
+// 公共 IPv6，私网/隧道 IPv4 搭配 ::1，显式给了 IPv6 则用给定的）。
+//
+// IPv6 一并写成静态值是为了顶掉路由器 DHCPv6 下发的 fe80::1（Windows 优先用它，
+// 且它会返回污染答案）。IPv6 写入失败只记警告、不让整次连接失败：关掉 IPv6 的
+// 机器本来就不会被 IPv6 DNS 污染，没必要为它作废接管。
 func setAdapterDNS(l winipcfg.LUID, servers []string) error {
 	addrs := make([]netip.Addr, 0, len(servers))
 	for _, s := range servers {
@@ -471,17 +483,41 @@ func setAdapterDNS(l winipcfg.LUID, servers []string) error {
 			addrs = append(addrs, a)
 		}
 	}
-	return l.SetDNS(windows.AF_INET, addrs, nil)
+	err4 := l.SetDNS(windows.AF_INET, addrs, nil)
+	if err6 := l.SetDNS(windows.AF_INET6, clientDNS6(servers), nil); err6 != nil {
+		logf("设置网卡 IPv6 DNS 失败（IPv4 DNS 已生效）: %v", err6)
+	}
+	return err4
 }
 
-// applyIfaceDNS 按快照记录的方式还原一张网卡的 DNS。
+// applyIfaceDNS 按快照记录的方式还原一张网卡的 DNS（IPv4 与 IPv6 各自按原来源还原）。
 // 自动来源或来源未知 → 清空静态设置让 DHCP 重新下发；只有明确是静态配置时
-// 才写回原地址（见 IfaceDNS.DNSAuto）。
+// 才写回原地址（见 IfaceDNS.DNSAuto / DNS6Auto）。
 func applyIfaceDNS(l winipcfg.LUID, iface IfaceDNS) error {
+	var err4, err6 error
 	if iface.restoreAsAuto() {
-		return l.FlushDNS(windows.AF_INET)
+		err4 = l.FlushDNS(windows.AF_INET)
+	} else {
+		var addrs []netip.Addr
+		for _, s := range iface.DNS {
+			if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is4() {
+				addrs = append(addrs, a)
+			}
+		}
+		err4 = l.SetDNS(windows.AF_INET, addrs, nil)
 	}
-	return setAdapterDNS(l, iface.DNS)
+	if iface.restore6AsAuto() {
+		err6 = l.FlushDNS(windows.AF_INET6)
+	} else {
+		var addrs6 []netip.Addr
+		for _, s := range iface.DNS6 {
+			if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is6() {
+				addrs6 = append(addrs6, a)
+			}
+		}
+		err6 = l.SetDNS(windows.AF_INET6, addrs6, nil)
+	}
+	return errors.Join(err4, err6)
 }
 
 // restoreIfacesDNS 按快照逐张网卡还原 DNS，返回每张网卡的错误。
@@ -582,6 +618,9 @@ func restoreSnapshot(s Snapshot, cfg NetConfig) error {
 		if err := tun.LUID.FlushDNS(windows.AF_INET); err != nil && !routeMissing(err) {
 			fail(fmt.Errorf("清理隧道网卡 DNS: %w", err))
 		}
+		if err := tun.LUID.FlushDNS(windows.AF_INET6); err != nil && !routeMissing(err) {
+			fail(fmt.Errorf("清理隧道网卡 IPv6 DNS: %w", err))
+		}
 	}
 
 	var def adapterInfo
@@ -653,6 +692,9 @@ func restoreSnapshot(s Snapshot, cfg NetConfig) error {
 					if d == gw {
 						if ferr := a.LUID.FlushDNS(windows.AF_INET); ferr != nil && !routeMissing(ferr) {
 							fail(fmt.Errorf("清理网卡 %s 的残留 DNS: %w", a.Name, ferr))
+						}
+						if ferr := a.LUID.FlushDNS(windows.AF_INET6); ferr != nil && !routeMissing(ferr) {
+							fail(fmt.Errorf("清理网卡 %s 的残留 IPv6 DNS: %w", a.Name, ferr))
 						}
 						break
 					}

@@ -58,10 +58,18 @@ type IfaceDNS struct {
 	// 来源未知时同样按自动处理 —— 写死旧地址的结果是解析全超时，而清空最多
 	// 让用户重配一次。
 	DNSAuto *bool `json:"dns_auto,omitempty"`
+
+	// DNS6 / DNS6Auto 记下接管前的 IPv6 DNS 及其来源，含义同 DNS / DNSAuto。
+	// 接管会把 IPv6 DNS 一并写成静态公共解析器，顶掉路由器 DHCPv6 下发的 v6 DNS。
+	DNS6     []string `json:"dns6,omitempty"`
+	DNS6Auto *bool    `json:"dns6_auto,omitempty"`
 }
 
 // restoreAsAuto 报告还原这张网卡时是否清空静态 DNS 设置、回到 DHCP 自动获取。
 func (i IfaceDNS) restoreAsAuto() bool { return i.DNSAuto == nil || *i.DNSAuto }
+
+// restore6AsAuto 报告还原 IPv6 DNS 时是否回到自动获取。
+func (i IfaceDNS) restore6AsAuto() bool { return i.DNS6Auto == nil || *i.DNS6Auto }
 
 // adapterRef / adapterKey 是快照侧与系统侧的网卡标识。
 //
@@ -239,6 +247,48 @@ func BuildNetConfig(inv pki.Invite) NetConfig {
 // 都会拿到污染答案，见 nrptNamespaces 的注释）。所以系统 DNS 交给公共的更快，
 // 这些域名的解析不受影响。
 var defaultClientDNS = []string{"223.5.5.5", "119.29.29.29"}
+
+// defaultClientDNS6 是接管期间一并写到网卡上的 IPv6 DNS（阿里公共 DNS，与默认 IPv4 同一家）。
+//
+// Windows 会优先使用网卡上的 IPv6 DNS。只改 IPv4 DNS 时，路由器通过 DHCPv6 下发的
+// fe80::1 仍留在物理网卡上抢答，把 pi.antapp.cc 解析成伪造的 IPv6（2406:cb42:...）
+// 和伪造的 IPv4（177.5.48.1）——已在其机器上实测确认。写成静态 IPv6 DNS 后，DHCPv6
+// 下发的地址会被替换掉，不会再漏回本地路由器。
+var defaultClientDNS6 = []string{"2400:3200::1", "2400:3200:baba::1"}
+
+// clientDNS6 决定与给定 IPv4 DNS 搭配的 IPv6 DNS：
+//   - 显式给了 IPv6 就用它；
+//   - 给的是私网/隧道网关 IPv4（如隧道网关 10.10.0.1、内网 AD DNS，典型于 ANTAPP_CLIENT_DNS=tunnel
+//     或 NRPT 失败回退），IPv6 写 ::1（本机回环，几毫秒拒绝）—— 因为隧道网关没有 IPv6 地址可写，
+//     若写公网 defaultClientDNS6，Windows 优先用 IPv6 DNS 会绕过隧道/内网解析器去公网查询，
+//     「全部走隧道解析」和内网域名解析都会失效；指向 ::1 则强制回落到 IPv4 私网解析器；
+//   - 给的是公网 IPv4（常规接管场景），回退到默认公共 IPv6 DNS 顶掉路由器 fe80::1。
+func clientDNS6(servers []string) []netip.Addr {
+	out := make([]netip.Addr, 0, len(servers))
+	hasPublicV4 := false
+	for _, s := range servers {
+		a, err := netip.ParseAddr(strings.TrimSpace(s))
+		if err != nil {
+			continue
+		}
+		if a.Is6() {
+			out = append(out, a)
+		} else if a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() {
+			hasPublicV4 = true
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if !hasPublicV4 && len(servers) > 0 {
+		return []netip.Addr{netip.IPv6Loopback()}
+	}
+	out = make([]netip.Addr, 0, len(defaultClientDNS6))
+	for _, s := range defaultClientDNS6 {
+		out = append(out, netip.MustParseAddr(s))
+	}
+	return out
+}
 
 // resolveClientDNS 决定接管时给系统配哪些 DNS。
 //

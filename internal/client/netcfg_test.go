@@ -166,6 +166,51 @@ func TestIfaceDNSRestoreKeepsSource(t *testing.T) {
 	}
 }
 
+// IPv6 DNS 同样按原来源还原：自动来源清空回自动，静态来源写回原值；
+// 旧快照没记 IPv6 来源时按自动处理。
+func TestIfaceDNSRestore6KeepsSource(t *testing.T) {
+	auto, static := true, false
+	cases := []struct {
+		name     string
+		iface    IfaceDNS
+		wantAuto bool
+	}{
+		{"DHCPv6 自动获取的还原成自动", IfaceDNS{DNS6: []string{"fe80::1"}, DNS6Auto: &auto}, true},
+		{"静态 IPv6 DNS 还原成静态原值", IfaceDNS{DNS6: []string{"2400:3200::1"}, DNS6Auto: &static}, false},
+		{"旧快照没记 IPv6 来源按自动处理", IfaceDNS{DNS6: []string{"fe80::1"}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.iface.restore6AsAuto(); got != tc.wantAuto {
+				t.Errorf("restore6AsAuto = %v，期望 %v", got, tc.wantAuto)
+			}
+		})
+	}
+}
+
+func TestClientDNS6FallsBackAndRespectsExplicitV6(t *testing.T) {
+	fallback := clientDNS6([]string{"223.5.5.5", "119.29.29.29"})
+	if len(fallback) != len(defaultClientDNS6) {
+		t.Fatalf("纯 IPv4 输入应回退默认 IPv6 DNS，得到 %v", fallback)
+	}
+	for _, a := range fallback {
+		if !a.Is6() {
+			t.Fatalf("回退结果必须全是 IPv6，得到 %v", fallback)
+		}
+	}
+	mixed := clientDNS6([]string{"223.5.5.5", "2001:4860:4860::8888"})
+	if len(mixed) != 1 || mixed[0].String() != "2001:4860:4860::8888" {
+		t.Fatalf("显式指定的 IPv6 应优先保留，得到 %v", mixed)
+	}
+	// 隧道网关 / 内网 DNS 场景不能把 IPv6 指到公网（否则绕过隧道和内网解析器）。
+	for _, servers := range [][]string{{"10.10.0.1"}, {"192.168.1.1", "10.0.0.2"}} {
+		got := clientDNS6(servers)
+		if len(got) != 1 || got[0] != netip.IPv6Loopback() {
+			t.Fatalf("私网 DNS %v 应回退到 ::1 强制走 IPv4，得到 %v", servers, got)
+		}
+	}
+}
+
 // ---------- 向后兼容 ----------
 
 // 旧版本写下的 state.json 没有 guid / dns_auto / split_routes。缺字段不能崩，
