@@ -210,7 +210,7 @@ func stubHealthProbes(t *testing.T, control, dns, public error) {
 	oldControl, oldDNS, oldPublic := controlProbe, dnsProbe, publicProbe
 	controlProbe = func(context.Context, string, time.Duration) error { return control }
 	dnsProbe = func(context.Context, []string) error { return dns }
-	publicProbe = func(context.Context) error { return public }
+	publicProbe = func(context.Context, string) error { return public }
 	t.Cleanup(func() { controlProbe, dnsProbe, publicProbe = oldControl, oldDNS, oldPublic })
 }
 
@@ -256,7 +256,7 @@ func TestHealthCheckStopsAfterControlFailure(t *testing.T) {
 	}
 	var dnsCalled, publicCalled bool
 	dnsProbe = func(context.Context, []string) error { dnsCalled = true; return nil }
-	publicProbe = func(context.Context) error { publicCalled = true; return nil }
+	publicProbe = func(context.Context, string) error { publicCalled = true; return nil }
 	t.Cleanup(func() { controlProbe, dnsProbe, publicProbe = oldControl, oldDNS, oldPublic })
 
 	if err := app.healthCheck(context.Background()); err == nil {
@@ -311,7 +311,7 @@ func TestHealthCheckUsesConfiguredDNS(t *testing.T) {
 	oldControl, oldDNS, oldPublic := controlProbe, dnsProbe, publicProbe
 	controlProbe = func(context.Context, string, time.Duration) error { return nil }
 	dnsProbe = func(_ context.Context, servers []string) error { got = servers; return nil }
-	publicProbe = func(context.Context) error { return nil }
+	publicProbe = func(context.Context, string) error { return nil }
 	t.Cleanup(func() { controlProbe, dnsProbe, publicProbe = oldControl, oldDNS, oldPublic })
 
 	if err := app.healthCheck(context.Background()); err != nil {
@@ -331,7 +331,7 @@ func TestHealthCheckFallsBackToNetConfigDNS(t *testing.T) {
 	oldControl, oldDNS, oldPublic := controlProbe, dnsProbe, publicProbe
 	controlProbe = func(context.Context, string, time.Duration) error { return nil }
 	dnsProbe = func(_ context.Context, servers []string) error { got = servers; return nil }
-	publicProbe = func(context.Context) error { return nil }
+	publicProbe = func(context.Context, string) error { return nil }
 	t.Cleanup(func() { controlProbe, dnsProbe, publicProbe = oldControl, oldDNS, oldPublic })
 
 	if err := app.healthCheck(context.Background()); err != nil {
@@ -358,7 +358,7 @@ func TestHealthCheckFallbackHonorsEnvDNS(t *testing.T) {
 	oldControl, oldDNS, oldPublic := controlProbe, dnsProbe, publicProbe
 	controlProbe = func(context.Context, string, time.Duration) error { return nil }
 	dnsProbe = func(_ context.Context, servers []string) error { got = servers; return nil }
-	publicProbe = func(context.Context) error { return nil }
+	publicProbe = func(context.Context, string) error { return nil }
 	t.Cleanup(func() { controlProbe, dnsProbe, publicProbe = oldControl, oldDNS, oldPublic })
 
 	if err := app.healthCheck(context.Background()); err != nil {

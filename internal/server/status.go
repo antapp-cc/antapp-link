@@ -58,6 +58,8 @@ type Status struct {
 	// UDP 转发累计计数（TCP 转发之外的 31400-31409/udp）。
 	UDPForwardPackets uint64 `json:"udp_forward_packets,omitempty"`
 	UDPForwardBytes   uint64 `json:"udp_forward_bytes,omitempty"`
+	UDPForwardActive  int    `json:"udp_forward_active,omitempty"`
+	UDPForwardRefused uint64 `json:"udp_forward_refused,omitempty"`
 	// Goroutines 是写状态那一刻的 goroutine 数。长期盯它有没有单调上涨，
 	// 比事后查 pprof 更容易发现「每次重连泄漏一点」这类问题。
 	Goroutines int `json:"goroutines,omitempty"`
@@ -132,7 +134,7 @@ type SlotStatus struct {
 	QueueDepth   int    `json:"queue_depth,omitempty"`
 	PendingBytes uint64 `json:"pending_bytes,omitempty"`
 	// Drops 是该槽写队列满、整批丢弃的累计次数。它给 slotQueueLen 定值提供依据：
-	// 队列深度该按链路 BDP 算（跨境 200ms / 10Mbps 约 250KB），现在 16 批约 256KB —
+	// 队列深度该按链路 BDP 算（跨境 200ms / 10Mbps 约 250KB），现在 256 批合计约 4MiB —
 	// 到底够不够看真实丢包率，所以先让它可见。
 	Drops uint64 `json:"drops"`
 }

@@ -18,12 +18,30 @@ import (
 
 // UDP 数据通道的保活参数。
 //
-// 家宽 NAT 的空洞通常 30 秒~2 分钟就关，15 秒留足余量；45 秒收不到任何回包就判可疑。
+// 家宽 NAT 的空洞通常 30 秒~2 分钟就关，15 秒留足余量；40 秒收不到任何回包判死。
 const (
 	udpKeepaliveInterval = 15 * time.Second
-	udpDeadAfter         = 45 * time.Second
-	udpProbeTimeout      = 6 * time.Second
+	// udpDeadAfter 收不到任何已认证回包超过 40 秒判死。
+	//
+	// 取值必须严格落在 (2×keepalive, 3×keepalive) = (30s, 45s) 区间内，原因是 keepalive
+	// 循环「先判死、后发保活」：若取 30s，t=30s 的检查会在发送第 2 个保活之前执行，
+	// 导致 t=15s 只丢 1 个保活包就在 t=30s 被误判死；原值 45s 同理会在 t=45s 丢 2 包即死。
+	// 取 40s 时：t=15s、t=30s 都正常发出保活，只有第 1、2 个保活及回包全部丢失后，
+	// 到 t=45s 才真正判死，比原 45s 更少误杀、又不会让死链空等更久。
+	udpDeadAfter = 40 * time.Second
+	// udpSocketReadBuf 是收包缓冲：按内核 IP 包最大长度（65535）分配，而不是 1600。
+	// 若本机网卡开了 LSO/GRO 聚合出大于 MTU 的包，1600 的缓冲会让 UDP 报文被静默截断，
+	// GCM 校验失败、整包无声丢失。服务端对称使用同一缓冲大小。
+	udpSocketReadBuf = 65535
+	udpProbeTimeout  = 6 * time.Second
 )
+
+// errUDPChannelDead 标记「会话已建立后 UDP 数据通道被动失效」。
+//
+// 只给这一条路径套 3 秒短退避：此时本端已主动 Close 掉旧 UDP socket，服务端无残留
+// 会话状态。而启动阶段 startUDPChannel 探测失败仍走常规退避——UDP 端口被封时避免
+// 每 9 秒一轮「握手→探测→失败」的高频死循环。
+var errUDPChannelDead = errors.New("UDP 数据通道中途失效")
 
 // udpChannel 是客户端侧的 UDP 数据通道。
 //
@@ -49,7 +67,7 @@ type udpChannel struct {
 	// sendErrStreak 是连续发送失败的次数，成功一次归零。
 	//
 	// 只统计、不据此关闭通道：UDP 的 Write 失败通常意味着 socket 或出接口已经坏了
-	// （普通丢包不会让 Write 报错），连续失败是「45 秒判死」之外能提前拿到的证据；
+	// （普通丢包不会让 Write 报错），连续失败是「超时判死」之外能提前拿到的证据；
 	// 但要不要据此提前判失效需要实测样本，见运行优化报告第 6 项。
 	sendErrStreak atomic.Int64
 	closed        chan struct{}
@@ -212,7 +230,7 @@ func (c *udpChannel) send(ctx context.Context, pkt []byte) (int, error) {
 
 // recvLoop 收服务端发来的包，解密后写网卡。
 func (c *udpChannel) recvLoop(ctx context.Context, dev Device) {
-	buf := make([]byte, proto.MaxUDPPacket)
+	buf := make([]byte, udpSocketReadBuf)
 	for {
 		select {
 		case <-ctx.Done():
@@ -342,9 +360,9 @@ func (s *clientSession) watchUDP(ctx context.Context, errCh chan<- error) {
 	default:
 	}
 	if cause := u.failCause(); cause != nil {
-		// run 可能已经因别的错误返回，errCh 没人收；非阻塞投递避免协程卡住
+		// 包上哨兵错误让 Run 走 3 秒短退避（本端已关旧 socket，无需等 TCP 残留清理）
 		select {
-		case errCh <- cause:
+		case errCh <- fmt.Errorf("%w: %v", errUDPChannelDead, cause):
 		default:
 		}
 	}

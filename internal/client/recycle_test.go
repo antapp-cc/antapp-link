@@ -13,12 +13,18 @@ import (
 )
 
 // 把周期压到毫秒级，否则一个用例要跑满整个周期。
-func withFastRecycle(t *testing.T, every, probe, retry time.Duration, busy uint64) {
+func withFastRecycle(t *testing.T, every, probe, retry time.Duration, busy uint64, maxDeferrals ...int) {
 	t.Helper()
 	oldEvery, oldProbe, oldRetry, oldBusy := recycleEvery, recycleBusyProbe, recycleRetry, recycleBusyBytes
-	recycleEvery, recycleBusyProbe, recycleRetry, recycleBusyBytes = every, probe, retry, busy
+	oldMax := recycleMaxDeferrals
+	md := 6
+	if len(maxDeferrals) > 0 {
+		md = maxDeferrals[0]
+	}
+	recycleEvery, recycleBusyProbe, recycleRetry, recycleBusyBytes, recycleMaxDeferrals = every, probe, retry, busy, md
 	t.Cleanup(func() {
 		recycleEvery, recycleBusyProbe, recycleRetry, recycleBusyBytes = oldEvery, oldProbe, oldRetry, oldBusy
+		recycleMaxDeferrals = oldMax
 	})
 }
 
@@ -64,8 +70,8 @@ func TestRecycleAtFiresWhenIdle(t *testing.T) {
 
 // 正在传大量数据时必须推迟：重建会断 8 秒，比劣化本身更难受。
 func TestRecycleAtDefersWhenBusy(t *testing.T) {
-	// 门槛设得很低，只要有一点流量就算忙
-	withFastRecycle(t, 30*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 100)
+	// 门槛设得很低，只要有一点流量就算忙；推迟上限给足，确保本用例测的是「推迟到取消」
+	withFastRecycle(t, 30*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 100, 100)
 	s := newRecycleSession()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
@@ -92,13 +98,35 @@ func TestRecycleAtDefersWhenBusy(t *testing.T) {
 	defer func() { close(stop); wg.Wait() }()
 
 	err := s.recycleAt(ctx)
-	// 一直忙 → 永远推迟 → ctx 到期返回 nil，绝不能返回哨兵错误
+	// 在允许推迟次数内：一直忙会推迟到 ctx 到期返回 nil，返回哨兵说明没等推迟就直接重建了
 	if errors.Is(err, errScheduledRecycle) {
-		t.Fatal("正在传数据时不该重建连接")
+		t.Fatal("繁忙且在推迟上限内时不该立即重建连接")
 	}
-	// 推迟次数要记下来：报告要求能回答「为什么本该按周期断一次却没断」
 	if s.recycleDeferrals == 0 {
 		t.Fatal("持续繁忙却一次推迟都没记下")
+	}
+}
+
+// 繁忙不会无限推迟：到达 recycleMaxDeferrals 次后必须强制返回哨兵重建，
+// 否则持续中高流量节点会被永远锁死在劣化的 ECMP 路径上。
+func TestRecycleForcesRebuildAfterMaxDeferrals(t *testing.T) {
+	// busy 门槛设 0：busy >= 0 恒成立，不依赖后台 goroutine 调度，每次检查必定判「忙」
+	withFastRecycle(t, 5*time.Millisecond, time.Millisecond, time.Millisecond, 0, 3)
+	s := newRecycleSession()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err := s.recycleAt(ctx)
+	if !errors.Is(err, errScheduledRecycle) {
+		t.Fatalf("达到最大推迟次数后应返回哨兵重建，实际: %v", err)
+	}
+	if s.recycleDeferrals != 3 {
+		t.Fatalf("应恰好推迟 3 次后重建，实际 %d 次", s.recycleDeferrals)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("强制重建耗时超出预期")
 	}
 }
 

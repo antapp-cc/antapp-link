@@ -5,11 +5,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -868,13 +871,14 @@ func (a *App) applyNCSIProbe(ctx context.Context) {
 var (
 	// healthProbeInterval 是自检间隔。
 	//
-	// 10 分钟足够短：真失效时最晚半小时内就会重建；又足够长，不会让一条跨境链路
-	// 的抖动误判成故障（自检本身要占隧道带宽，Pi 节点上行常态是满的）。
-	healthProbeInterval = 10 * time.Minute
+	// 2 分钟：自检第一优先打隧道网关上的自建 HTTP 探针（几十字节、不经外部公网），
+	// 开销可以忽略，所以可以放心加密。配合 healthProbeFailLimit=3，数据面真失效时
+	// 最晚约 6 分钟自愈重建（原来 10 分钟 × 3 = 最长半小时）。
+	healthProbeInterval = 2 * time.Minute
 	// healthProbeFailLimit 是连续失败多少次才动手。
 	//
-	// 3 次 = 30 分钟：DNS 中继偶尔抽一下、链路丢包连续丢两轮都可能，不值得为此
-	// 断一次网；连续三轮都失败才说明数据面真的不动了。
+	// 3 次（间隔 2 分钟）：偶发链路抖动或单轮丢包不会被当成故障，连续三轮（覆盖
+	// 至少 4~6 分钟）都不通才说明数据面真的不动了，触发断开重建。
 	healthProbeFailLimit = 3
 	// healthProbeTimeout 是周期自检的外层预算。healthCheck 自己还有更紧的
 	// healthCheckBudget（55 秒）封顶，这里只是给 ctx 兜底，防止某层实现卡死。
@@ -998,7 +1002,7 @@ var (
 		return probeTCP(ctx, addr, timeout)
 	}
 	dnsProbe    = probeTunnelDNS
-	publicProbe = probePublicHTTP
+	publicProbe = probeTunnelHTTP
 )
 
 // probeDomains 是 DNS 自检的域名。两个而不是一个：单个域名被过滤/故障时不该
@@ -1011,14 +1015,20 @@ var probeDomains = []string{"www.baidu.com", "www.qq.com"}
 // 连接要等一分多钟才看到失败。层内超时各自生效，这个只做总封顶。
 var healthCheckBudget = 55 * time.Second
 
-// publicProbeURLs 是公网数据面自检的目标。任一收到响应即算通过 —— 目标本身
-// 返回 3xx 也算，这一层只证明「业务包出得去、回得来」。
+// publicProbeURLs 是公网数据面自检的外部兜底目标（隧道网关探针不可用时才用到）。
+// 任一收到响应即算通过 —— 目标本身返回 3xx 也算，这一层只证明「业务包出得去、回得来」。
 //
-// 必须是「一定走隧道」的境外目标。客户端装了国内分流（国内网段直连、其余走隧道），
-// 探测目标如果解析到国内 IP 就会绕过隧道、直接走本地宽带 —— 那样隧道数据面坏了
-// 这一层照样通过，等于没测。1.1.1.1 是固定境外 IP，不会命中分流表，证书也带 IP SAN；
-// google 作为域名兜底，解析结果同样在境外。
-var publicProbeURLs = []string{"https://1.1.1.1/", "https://www.google.com/"}
+// 必须是「一定走隧道」且在当前云服线路上可达的境外目标。客户端装了国内分流（国内网段
+// 直连、其余走隧道），探测目标解析到国内 IP 就会绕过隧道直连宽带，等于没测。
+// 1.1.1.1 是固定境外 IP 不命中分流表，证书带 IP SAN；github.com 在当前香港线路上实测
+// 可达。之前放的是 www.google.com —— 该机房到 Google 路由黑洞、必定超时，一旦 1.1.1.1
+// 抖一下去试它就白等 12 秒再失败，连续三次就会把好好的隧道误拆重连。
+var publicProbeURLs = []string{"https://1.1.1.1/", "https://github.com/"}
+
+// tunnelProbePath 是服务端 NCSI 自建探针路径（监听在隧道网关 80 端口，INPUT 已放行）。
+// 探测它一定走隧道、只走几毫秒、不依赖外部公网可用性，也不会因为某个公网网站故障
+// 而误判隧道死亡。
+const tunnelProbePath = "/connecttest.txt"
 
 // publicProbeClient 走隧道直连，显式关掉系统代理：探测的是隧道出口，
 // 不能被 HTTP_PROXY 之类劫到别的路径上；也不复用连接，避免把探测连接挂在池里。
@@ -1054,9 +1064,17 @@ func (a *App) healthCheck(ctx context.Context) error {
 	// 第一级超时按跨境链路的实际成本给：隧道内 RTT 就是链路 RTT（晚高峰 250ms
 	// 且会重传），5 秒只够 SYN 重传两次，一旦赶上就要误判成「出网自检失败」——
 	// 而那条路的代价是把好好的隧道断掉、再还原用户网络。宁宽勿紧。
-	tunnelAddr := net.JoinHostPort(inv.Gateway, tunnelPortOf(inv))
-	if err := controlProbe(hctx, tunnelAddr, 15*time.Second); err != nil {
-		return fmt.Errorf("隧道内不通（%s）：%s", tunnelAddr, humanReason(err))
+	// 第一层只验证「隧道内到网关的 TCP 能连通」。优先探测网关 80 端口（NCSI 探针监听处，
+	// INPUT 已放行且只跑明文 HTTP）：绝不能拿裸 TCP connect 去怼 mTLS 隧道监听端口
+	//（t.inv.Server 的端口），握手不完成就 Close 会让服务端记一条
+	// 「TLS 握手失败」WARN——2 分钟一次自检等于给每台节点定时刷假告警。
+	// 网关 80 不通时才回退原隧道端口（兼容未开启探针的旧服务端）。
+	tunnelAddr := net.JoinHostPort(inv.Gateway, "80")
+	if err := controlProbe(hctx, tunnelAddr, 10*time.Second); err != nil {
+		altAddr := net.JoinHostPort(inv.Gateway, tunnelPortOf(inv))
+		if altErr := controlProbe(hctx, altAddr, 10*time.Second); altErr != nil {
+			return fmt.Errorf("隧道内不通（%s）：%s", tunnelAddr, humanReason(err))
+		}
 	}
 
 	// 必须探测「实际配给系统的 DNS」，不是连接码里那份：接管时 resolveClientDNS
@@ -1076,7 +1094,7 @@ func (a *App) healthCheck(ctx context.Context) error {
 			len(dnsServers), len(probeDomains), humanReason(err))
 	}
 
-	if err := publicProbe(hctx); err != nil {
+	if err := publicProbe(hctx, inv.Gateway); err != nil {
 		return fmt.Errorf("公网数据面不通（隧道出口）：%s", humanReason(err))
 	}
 	return nil
@@ -1110,26 +1128,54 @@ func probeTunnelDNS(ctx context.Context, servers []string) error {
 	return lastErr
 }
 
-// probePublicHTTP 经隧道出口做一次真实 HTTP 请求。
+// probeTunnelHTTP 经隧道做真实数据面探测：优先打隧道网关上的自建探针，不通再试
+// 公网外部目标（兼容未开启 80 端口探针的旧服务端）。
 //
-// 控制面端口可达 + DNS 能解析，都不代表服务端 NAT 与上游路由能把业务包送出去
-// 再带回来 —— 这一层专门补这个洞。两个目标任一成功即通过。
-func probePublicHTTP(ctx context.Context) error {
+// 控制面 TCP 端口可达 + DNS 能解析，都不代表隧道双向数据面还通。网关探针在隧道内网
+// 里，既不消耗公网带宽也不受外部网站可达性影响；只有它也不通、公网兜底也不通时才
+// 判定数据面失效。
+func probeTunnelHTTP(ctx context.Context, gateway string) error {
 	var lastErr error
-	for _, u := range publicProbeURLs {
-		if err := probeOneHTTP(ctx, u); err != nil {
+	if addr, ok := gatewayProbeAddr(gateway); ok {
+		if err := probeOneHTTP(ctx, "http://"+addr+tunnelProbePath, 5*time.Second, true); err == nil {
+			return nil
+		} else {
 			lastErr = err
+		}
+	}
+	var pubErr error
+	for _, u := range publicProbeURLs {
+		if err := probeOneHTTP(ctx, u, 10*time.Second, false); err != nil {
+			pubErr = err
 			continue
 		}
 		return nil
 	}
+	if pubErr != nil {
+		return fmt.Errorf("%v（公网兜底也不通: %v）", lastErr, pubErr)
+	}
 	return lastErr
 }
 
-func probeOneHTTP(ctx context.Context, u string) error {
-	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+// gatewayProbeAddr 返回网关探针的 host:port：连接码/邀请里的网关通常是纯 IPv4
+// （端口默认 80）；显式带端口时尊重端口（供联调与单测使用）。
+func gatewayProbeAddr(gateway string) (string, bool) {
+	host := strings.TrimSpace(gateway)
+	port := "80"
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		host, port = h, p
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil || !a.Is4() {
+		return "", false
+	}
+	return net.JoinHostPort(a.Unmap().String(), port), true
+}
+
+func probeOneHTTP(ctx context.Context, u string, timeout time.Duration, expectOK bool) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
@@ -1137,7 +1183,16 @@ func probeOneHTTP(ctx context.Context, u string) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	// 网关探针要求 200；公网外部兜底目标返回非 5xx 也算链路有回包（只证明出得去回得来）。
+	if expectOK {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("网关探针返回 HTTP %d", resp.StatusCode)
+		}
+	} else if resp.StatusCode >= 500 {
+		return fmt.Errorf("返回 HTTP %d", resp.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 

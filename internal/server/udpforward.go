@@ -28,17 +28,34 @@ var (
 )
 
 // udpForwardCounters 是 UDP 转发的累计计数（多端口共用），写进状态文件供 status 展示。
+// activeSessions / refusedSessions 用来发现公网扫描把会话表打满：满了之后外部包会被
+// 静默丢弃，以前没有任何告警，运维只能看到「UDP 转发时通时不通」却找不到原因。
 var udpForwardCounters struct {
 	rxPackets, rxBytes, txPackets, txBytes atomic.Uint64
+	activeSessions                         atomic.Int64
+	refusedSessions                        atomic.Uint64
+	// lastFullLogUnixNano 存上次满表告警时间，按 60 秒窗口限频，防公网扫描刷爆日志。
+	lastFullLogUnixNano atomic.Int64
 }
 
-// udpForwardSnapshot 返回 UDP 转发累计收发包数与字节数；一次都没转发过时 ok=false。
-func udpForwardSnapshot() (packets, bytes uint64, ok bool) {
+// udpForwardSnapshot 返回 UDP 转发累计收发、当前活跃会话与累计拒建会话数。
+func udpForwardSnapshot() (packets, bytes uint64, activeSessions int, refusedSessions uint64) {
 	rxP, txP := udpForwardCounters.rxPackets.Load(), udpForwardCounters.txPackets.Load()
-	if rxP+txP == 0 {
-		return 0, 0, false
+	return rxP + txP, udpForwardCounters.rxBytes.Load() + udpForwardCounters.txBytes.Load(),
+		int(udpForwardCounters.activeSessions.Load()), udpForwardCounters.refusedSessions.Load()
+}
+
+// shouldLogUDPForwardFull 限频判断：每 60 秒最多打印一条满表告警。
+func shouldLogUDPForwardFull(now int64) bool {
+	for {
+		last := udpForwardCounters.lastFullLogUnixNano.Load()
+		if now-last < int64(time.Minute) {
+			return false
+		}
+		if udpForwardCounters.lastFullLogUnixNano.CompareAndSwap(last, now) {
+			return true
+		}
 	}
-	return rxP + txP, udpForwardCounters.rxBytes.Load() + udpForwardCounters.txBytes.Load(), true
 }
 
 type udpForward struct {
@@ -164,6 +181,11 @@ func (f *udpForward) dispatch(from *net.UDPAddr, pkt []byte) {
 	if sess == nil {
 		if len(f.sessions) >= udpForwardMaxSessions {
 			f.mu.Unlock()
+			udpForwardCounters.refusedSessions.Add(1)
+			if shouldLogUDPForwardFull(time.Now().UnixNano()) {
+				f.log.Warn("UDP 转发会话已达上限，丢弃新来源的包（疑似公网扫描）",
+					"max_sessions", udpForwardMaxSessions, "port", f.port)
+			}
 			return
 		}
 		conn, err := net.DialUDP("udp", nil, f.target)
@@ -175,6 +197,7 @@ func (f *udpForward) dispatch(from *net.UDPAddr, pkt []byte) {
 		sess = &udpForwardSession{conn: conn, peer: from}
 		sess.touch()
 		f.sessions[key] = sess
+		udpForwardCounters.activeSessions.Add(1)
 		f.mu.Unlock()
 		go f.sessionReadLoop(key, sess)
 	} else {
@@ -271,24 +294,34 @@ func (f *udpForward) sweepLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			now := time.Now()
+			var removed int64
 			f.mu.Lock()
 			for key, sess := range f.sessions {
 				if sess.idleFor(now) > f.idleTimeout {
 					delete(f.sessions, key)
 					sess.conn.Close()
+					removed++
 				}
 			}
 			f.mu.Unlock()
+			if removed > 0 {
+				udpForwardCounters.activeSessions.Add(-removed)
+			}
 		}
 	}
 }
 
 func (f *udpForward) removeSession(key string, sess *udpForwardSession) {
+	removed := false
 	f.mu.Lock()
 	if f.sessions[key] == sess {
 		delete(f.sessions, key)
+		removed = true
 	}
 	f.mu.Unlock()
+	if removed {
+		udpForwardCounters.activeSessions.Add(-1)
+	}
 	_ = sess.conn.Close()
 }
 
@@ -307,6 +340,9 @@ func (f *udpForward) close() {
 	f.mu.Unlock()
 	for _, s := range sessions {
 		_ = s.conn.Close()
+	}
+	if len(sessions) > 0 {
+		udpForwardCounters.activeSessions.Add(-int64(len(sessions)))
 	}
 	_ = f.listen.Close()
 }

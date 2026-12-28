@@ -183,13 +183,19 @@ func startPortRelay(ctx context.Context, cfg Config, log *slog.Logger, tunnelUp 
 	return stop, st, nil
 }
 
+// relayDialTimeout 是转发器经隧道拨号节点机的超时。
+//
+// 取 3.5 秒而不是 6 秒：外层云服与节点机之间走隧道内网（云服本机 TUN → 隧道）。
+// Linux 默认 SYN 重传时刻为 t=0s、1s、3s、7s，3.5s 覆盖 t=0/1/3s 三次 SYN 发出
+// 及第 3 次回程（3s + RTT）；端口没开则秒回 RST。给 6 秒会让公网扫描器用「云服
+// 已 accept 但还在等节点拨号」的在途状态轻松占满 relayMaxActive=256 名额，挤掉
+// 真实节点连接。取 3.5 秒兼顾了两次 SYN 重传窗口，又把扫描占用窗口压掉四成。
+var relayDialTimeout = 3500 * time.Millisecond
+
 // handleRelayConn 双向搬运一条转发连接。任一方向出错即整条关闭。
 func handleRelayConn(conn *relayConn, target string, log *slog.Logger) {
 	defer conn.Close()
-	// 6 秒：目标是隧道内的跨境直连地址，Linux 的 SYN 重传是 1s/3s/7s，而这条链路
-	// 实测有 30% 级别丢包 —— 3 秒只容得下第二个 SYN，约 9% 的转发连接会被误判失败。
-	// 「节点机端口没服务」的快速路径靠对端回 RST（秒回），不依赖缩短这个超时。
-	upstream, err := net.DialTimeout("tcp", target, 6*time.Second)
+	upstream, err := net.DialTimeout("tcp", target, relayDialTimeout)
 	if err != nil {
 		log.Debug("转发连接拨号节点机失败", connLogAttrs(err, conn, "target", target)...)
 		return

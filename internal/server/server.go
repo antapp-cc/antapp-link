@@ -274,11 +274,21 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 
 	go s.pumpTun(runCtx)
 
-	// 端口转发必须先于 reportStatus 就位：reportStatus 第一轮就会写状态文件，那时
+	// 端口转发就绪判据：不仅要求有会话对象，还要求会话未收尾、控制连接仍在收到
+	// 心跳/数据（否则在节点机断网到 60 秒判死之间的一分钟空窗里，外部连接会被
+	// 假握手后挂在节点拨号上）。
+	tunnelReady := func() bool {
+		sess := s.currentSession()
+		if sess == nil {
+			return false
+		}
+		return tunnelSessionUsable(sess, time.Now())
+	}
+	// tunnelReady 传给端口转发器：节点机不在线或控制连接已静默判死前时直接关连接，
+	// 不去拨一个没人接的地址。之前的注释被插入位置挤掉了，这里一并写清。
 	// relay 若还是 nil，ForwardKnown 就是 false —— status 子命令会把这当成「状态文件
 	// 来自旧版本」，而其实只是刚启动。
-	// tunnelUp 传进去：节点机不在线时转发器直接关连接，不去拨一个没人接的地址
-	stopRelay, relayStat, err := startPortRelay(runCtx, cfg, logger, func() bool { return s.currentSession() != nil })
+	stopRelay, relayStat, err := startPortRelay(runCtx, cfg, logger, tunnelReady)
 	if err != nil {
 		// 不走 connLogAttrs：它把 "address already in use" 翻成人话后会把原始 err
 		// 吞掉，而这里的 err 带着失败的转发端口号，正是排障要看的东西。listen 字段
@@ -292,7 +302,7 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		defer stopRelay()
 	}
 	// UDP 转发：TCP 那套之外单独一组监听，补齐 Pi Node 官方要求的 31400-31409/udp。
-	stopUDPForward, udpErr := startUDPForward(runCtx, cfg, logger, func() bool { return s.currentSession() != nil })
+	stopUDPForward, udpErr := startUDPForward(runCtx, cfg, logger, tunnelReady)
 	if udpErr != nil {
 		logger.Warn("UDP 端口转发启动失败", "err", udpErr,
 			"forward_ports", fmt.Sprintf("%d-%d", cfg.ForwardPorts.Start, cfg.ForwardPorts.End))
@@ -641,16 +651,26 @@ func (s *Server) handshake(ctx context.Context, raw net.Conn) (*tls.Conn, string
 	}
 	if hello.Version != protoVersion {
 		// 明确告诉对端为什么连不上，否则老客户端只能看到连接被断开。
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye,
-			[]byte(fmt.Sprintf("协议版本 %d 不受支持，本服务端为 %d", hello.Version, protoVersion)))
+		writeBye(tlsConn, fmt.Sprintf("协议版本 %d 不受支持，本服务端为 %d", hello.Version, protoVersion))
 		return nil, "", helloPayload{}, false
 	}
 	if hello.Mode != "" && hello.Mode != pki.ModeTCP && hello.Mode != pki.ModeUDP {
-		_ = tlsConn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("不支持的数据通道模式"))
+		writeBye(tlsConn, "不支持的数据通道模式")
 		return nil, "", helloPayload{}, false
 	}
 	return tlsConn, name, hello, true
+}
+
+// writeBye 把拒绝原因发给对端并干净收尾。
+//
+// 关键点：写完 TypeBye 后调用 CloseWrite 发送 TLS close_notify。调用方返回时 defer
+// 的底层 TCP Close 若碰上接收缓冲里还有未读数据，内核可能改发 RST 把在途的 BYE 帧
+// 冲掉（客户端只看到 connection reset 而看不到原因）；先发 close_notify 则把
+// BYE 帧连同正常关闭告警按序交付给对端，ReadFrame 先读到 BYE、随后读到干净 EOF。
+func writeBye(tlsConn *tls.Conn, msg string) {
+	_ = tlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte(msg))
+	_ = tlsConn.CloseWrite()
 }
 
 // handleMember 处理成员连接：要求已有同证书、同 sid 的逻辑会话且槽位空闲。
@@ -658,22 +678,21 @@ func (s *Server) handshake(ctx context.Context, raw net.Conn) (*tls.Conn, string
 func (s *Server) handleMember(ctx context.Context, tlsConn *tls.Conn, name string, hello helloPayload) {
 	sess := s.currentSession()
 	if sess == nil || sess.sid == "" || sess.sid != hello.Sid || sess.name != name {
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("没有匹配的逻辑会话（控制连接未建立或 sid 不符）"))
+		writeBye(tlsConn, "没有匹配的逻辑会话（控制连接未建立或 sid 不符）")
 		return
 	}
 	if sess.udpOnly.Load() {
-		_ = tlsConn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("UDP 会话不接受 TCP 数据成员"))
+		writeBye(tlsConn, "UDP 会话不接受 TCP 数据成员")
 		return
 	}
 	// 熔断：拒绝不等于结束会话，客户端退避后到窗口外边自然会重试成功
 	if !s.joins.allow(sess.sid, time.Now()) {
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("成员连接失败次数过多，已暂停加入"))
+		writeBye(tlsConn, "成员连接失败次数过多，已暂停加入")
 		s.log.Debug("成员加入被熔断拒绝", "client", name, "sid", sess.sid)
 		return
 	}
 	if !sess.slotFree(hello.Member) {
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("槽位不可用"))
+		writeBye(tlsConn, "槽位不可用")
 		s.noteJoinFailure(sess)
 		return
 	}
@@ -690,7 +709,7 @@ func (s *Server) handleMember(ctx context.Context, tlsConn *tls.Conn, name strin
 		return
 	}
 	if !sess.commitSlot(hello.Member, tlsConn) {
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("槽位不可用"))
+		writeBye(tlsConn, "槽位不可用")
 		s.noteJoinFailure(sess)
 		return
 	}
@@ -888,14 +907,13 @@ func sameControlSession(cur *session, sid string) bool {
 func (s *Server) handleControl(ctx context.Context, tlsConn *tls.Conn, name string, hello helloPayload) {
 	if sameControlSession(s.currentSession(), hello.Sid) {
 		// 同会话的第二条控制连接：踢掉旧的会连累整条隧道，直接拒绝这一条
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("同一会话的控制连接已存在"))
+		writeBye(tlsConn, "同一会话的控制连接已存在")
 		s.log.Warn("拒绝重复的控制连接", "client", name, "sid", hello.Sid)
 		return
 	}
 
 	if hello.Mode == pki.ModeUDP && s.udp == nil {
-		_ = tlsConn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
-		_ = proto.WriteFrame(tlsConn, proto.TypeBye, []byte("服务端 UDP 数据通道不可用，不回退 TCP"))
+		writeBye(tlsConn, "服务端 UDP 数据通道不可用，不回退 TCP")
 		return
 	}
 	approved := 1
@@ -1216,10 +1234,11 @@ func (s *Server) reportStatus(ctx context.Context) {
 			st.ForwardRejected = rejected
 			st.ForwardSwept = idle
 		}
-		if pkts, bytes, ok := udpForwardSnapshot(); ok {
-			st.UDPForwardPackets = pkts
-			st.UDPForwardBytes = bytes
-		}
+		pkts, bytes, udpActive, udpRefused := udpForwardSnapshot()
+		st.UDPForwardPackets = pkts
+		st.UDPForwardBytes = bytes
+		st.UDPForwardActive = udpActive
+		st.UDPForwardRefused = udpRefused
 		if sess := s.currentSession(); sess != nil {
 			st.Client = sess.name
 			st.ConnectedAt = sess.connectedAt.Format(time.RFC3339)
@@ -1342,9 +1361,51 @@ func (s *slotConn) idleFor() time.Duration {
 const maxServerMembers = 4
 
 // slotQueueLen 是每槽待写批的队列深度。
-// 8 批只有约 128KB，按链路 BDP（跨境 200ms / 10Mbps 约 250KB）不够吸收突发，
-// 16 批约 256KB；再深会把排队时延和内存一起放大，所以停在 16。
-const slotQueueLen = 16
+//
+// 和客户端 slotTxLen 一起从 16 放到 64，再放到 256：两头都是同一套槽队列。64 批
+// 在测试服真实流量下仍会丢批，再放大吸收突发。每批上限约 16KiB，256 批合计约
+// 4MiB；再深会把排队时延和内存一起放大。
+const slotQueueLen = 256
+
+// tunnelForwardIdleLimit 是转发器判定「隧道链路仍可用」的控制连接最大静默时间。
+// 客户端 10 秒一次 PING，45 秒（丢 4 拍）未见控制帧就视为链路不可用，提前停拨；
+// 真正的会话清理仍由 clientDeadAfter（60 秒）负责。
+const tunnelForwardIdleLimit = 45 * time.Second
+
+// tunnelSessionUsable 判断会话是否可用于端口转发拨号（未收尾且控制连接活跃）。
+func tunnelSessionUsable(sess *session, now time.Time) bool {
+	if sess == nil || !sessionAlive(sess) {
+		return false
+	}
+	sess.mu.Lock()
+	var ctrl *slotConn
+	if len(sess.slots) > 0 {
+		ctrl = sess.slots[0]
+	}
+	sess.mu.Unlock()
+	if ctrl == nil {
+		return false
+	}
+	return now.Sub(time.Unix(0, ctrl.lastSeen.Load())) < tunnelForwardIdleLimit
+}
+
+// defaultSlotQueueBytes 是服务端单槽「在途待写」字节水位上限（128 KiB），与客户端
+// slotPendingBytesMax 对齐：256 批 × 16KiB 满队列会堆出秒级积压；实测 128 KiB 在
+// 满带宽上传时保持 0% 内层 ping 丢失和最低排队延迟。环境变量 ANTAPP_SERVER_SLOT_PENDING_BYTES 可调。
+var slotQueueBytesMax = envSlotQueueBytes()
+
+func envSlotQueueBytes() int64 {
+	const fallback int64 = 128 << 10
+	v := strings.TrimSpace(os.Getenv("ANTAPP_SERVER_SLOT_PENDING_BYTES"))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return fallback
+	}
+	return n
+}
 
 func newSlotConn(conn net.Conn) *slotConn {
 	sc := &slotConn{
@@ -1399,8 +1460,9 @@ func (s *slotConn) enqueue(batch []byte) {
 	if len(batch) == 0 {
 		return
 	}
-	// 先看队列满没满再拷贝：恒定溢出时不必白花一次 16KB 的分配和拷贝
-	if len(s.out) == cap(s.out) {
+	// 先看队列满没满、字节水位超没超再拷贝：恒定溢出时不白花一次 16KB 的分配和拷贝
+	if len(s.out) == cap(s.out) ||
+		(slotQueueBytesMax > 0 && s.pendingBytes.Load()+int64(len(batch)) > slotQueueBytesMax) {
 		s.drops.Add(1)
 		return
 	}

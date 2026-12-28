@@ -15,9 +15,9 @@ import (
 	"github.com/antapp-cc/antapp-link/internal/proto"
 )
 
-func TestSlotQueueCapacityIsSixteen(t *testing.T) {
-	if slotTxLen != 16 {
-		t.Fatalf("client slot queue depth = %d, want 16", slotTxLen)
+func TestSlotQueueCapacityIs256(t *testing.T) {
+	if slotTxLen != 256 {
+		t.Fatalf("client slot queue depth = %d, want 256", slotTxLen)
 	}
 }
 

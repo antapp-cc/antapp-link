@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	mathrand "math/rand"
 	"net"
 	"os"
 	"slices"
@@ -162,11 +163,8 @@ func (s *Stats) RTT() time.Duration {
 	return time.Duration(vals[n/2])
 }
 
-// Backoff 返回第 attempt 次重连前应等待的时长（attempt 从 0 开始）。
-//
-// 指数退避，10 秒起步、封顶 3 分钟。起点刻意不短：链路抖动往往几秒内就恢复，
-// 立刻重拨只会在对端刚断开、TCP 还没完全清理时反复失败，日志看着像在疯狂重连；
-// 等一下再试成功率更高，也不会给云服添无谓的连接压力。
+// Backoff 返回第 attempt 次重连前的基准等待时长（attempt 从 0 开始，不含抖动）。
+// 实际等待请用 BackoffJitter，把节点机的重连时刻错开，避免同时惊群冲击服务端。
 func Backoff(attempt int) time.Duration {
 	const (
 		base = 10 * time.Second
@@ -183,6 +181,39 @@ func Backoff(attempt int) time.Duration {
 		return cap
 	}
 	return d
+}
+
+// backoffRandInt63n 供测试注入固定随机源。
+var backoffRandInt63n = mathrand.Int63n
+
+// BackoffJitter 在 Backoff 基准值上加 ±20% 随机抖动。
+//
+// 无抖动时，服务端一次重启后几十台节点机会在同一个第 10 秒、第 20 秒、第 40 秒
+// 一起回连，形成周期性惊群；抖动后各节点天然错开。抖动幅度上下限对称，均值不变。
+func BackoffJitter(attempt int) time.Duration {
+	base := Backoff(attempt)
+	spread := int64(base / 5) // ±20%
+	return base + time.Duration(backoffRandInt63n(2*spread+1)-spread)
+}
+
+// sessionRetryDelay 决定一次会话结束后等多久重拨。
+//
+//   - 定期重建（errScheduledRecycle）：主动换端口，用短退避 recycleDelay；
+//   - 会话中途 UDP 数据面被动失效（errUDPChannelDead）：第一次给短退避 recycleDelay
+//     尽快恢复；若随后连续失败（attempt 递增），说明 UDP 很可能正被持续限速/封堵，
+//     必须逐级走常规退避（10s/20s/40s…），防止无限以每 3 秒一轮打 TLS 握手；
+//   - 启动阶段 UDP 探测失败不会包装 errUDPChannelDead，直接走常规退避加抖动。
+func sessionRetryDelay(attempt int, err error) time.Duration {
+	if errors.Is(err, errScheduledRecycle) {
+		return recycleDelay
+	}
+	if errors.Is(err, errUDPChannelDead) {
+		if attempt <= 0 {
+			return recycleDelay
+		}
+		return BackoffJitter(attempt - 1)
+	}
+	return BackoffJitter(attempt)
 }
 
 // sessionStableAfter 是一次连接「算真正可用」的最短存活时间。只完成握手就清零
@@ -602,16 +633,10 @@ func (t *Tunnel) Run(ctx context.Context) error {
 			// 把 attempt 清零成固定 10 秒一轮的互踢。
 			attempt = 0
 		}
-		// 定期重建用短退避。
-		//
-		// Backoff 的 10 秒起步是为「对端刚崩、内核里还有收尾的 TCP 状态」设计的，
-		// 主动断开不会撞上那种情况：本地 close 立刻发 FIN/RST，3 秒够走完 TLS 握手
-		// 和 JOIN。干等 10 秒只是白白拉低 uptime —— 对外部 Pi 节点来说这段时间
-		// 转发端口是关的，入站连接会失败重试。
-		retryIn := Backoff(attempt)
-		if errors.Is(err, errScheduledRecycle) {
-			retryIn = recycleDelay
-		}
+		// 定期重建与 UDP 数据面失效都用短退避：两者都是本端主动关掉了连接（不存在对端
+		// 残留 TCP 状态需要清理），干等 10 秒起步只会白白拉低 uptime —— 这段时间里
+		// 外部 Pi 节点与入站转发都是断的，3 秒足够走完 TLS 握手和 JOIN。
+		retryIn := sessionRetryDelay(attempt, err)
 		if err != nil {
 			// 适配器被外力干掉（系统停用/移除/驱动重置）时，重拨 TCP 救不了 ——
 			// 必须重建整个设备与网络配置。交给 App 的完整重连，本循环随之退出。
@@ -1005,9 +1030,45 @@ func newClientSession(t *Tunnel, conn net.Conn, sid string, tlsCfg *tls.Config, 
 	return sess
 }
 
-// slotTxLen 是每槽待写批的队列深度，和服务端的 slotQueueLen 对齐。
-// 8 批只有约 128KB，按链路 BDP 不够吸收突发；16 批约 256KB，再深会放大排队时延。
-const slotTxLen = 16
+// slotTxLen 是每槽待写批的队列深度上限（批数）。
+//
+// pinode 日志里 16 批的槽队列几乎每个采样窗口都顶到 16，丢包都落在这一层；前一级
+// 2048 包的 pktCh 从未满。64 批在测试服真实流量下仍会丢批，批数上限放到 256 吸收
+// 微突发。批数不再单独决定排队深度 —— 真正限制积压的是下面的字节水位上限。
+// 服务端下行槽队列 slotQueueLen 也同步到 256。
+const slotTxLen = 256
+
+// defaultSlotPendingBytes 是单槽「已入队但尚未写完」的字节水位上限（128 KiB）。
+//
+// 为什么不能只靠批数：每批上限 MaxBatchBytes=16KiB，256 批全满时是 4MiB，内层包在
+// 队列里就超时死掉了。2026-12-28 在香港云服（RTT 185ms）用 2 路 curl 打满上行的实测：
+//   - 关闭字节预算（纯 256 批）：ping 丢包 60%
+//   - 512 KiB：丢包 6%，平均 RTT 721ms
+//   - 128 KiB：丢包 0%，平均 RTT 356ms（基线 185ms）——128/192/256 KiB 三档对比中最优
+// 批数上限 256 保留用于吸收小包微突发，字节水位负责在大包洪峰时不堆出秒级排队。
+// 超出水位按 SlotQueueFull 丢批，内层 TCP 自己重传。
+//
+// 环境变量 ANTAPP_SLOT_PENDING_BYTES 可覆盖（0 表示关闭字节水位限制，仅按批数）。
+var slotPendingBytesMax = envSlotPendingBytes()
+
+func envSlotPendingBytes() int64 {
+	const fallback int64 = 128 << 10
+	v := strings.TrimSpace(os.Getenv("ANTAPP_SLOT_PENDING_BYTES"))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return fallback
+	}
+	return n
+}
+
+// overPendingBudget 判断再塞入 size 字节后是否会突破字节水位上限。
+// maxBytes <= 0 表示不限制字节，只看批数。
+func overPendingBudget(curPending, size, maxBytes int64) bool {
+	return maxBytes > 0 && curPending+size > maxBytes
+}
 
 // enqueue 把一批上行投递给槽 k 的写协程，立即返回。
 //
@@ -1060,7 +1121,8 @@ func (s *clientSession) enqueueOn(k int, conn net.Conn, batch []byte) {
 	// 拥塞时这条路径每批都要 make 一个 20KB 的切片再扔掉：Pi 节点实测 10 分钟
 	// 丢 8000 批，等于每秒白分配 266KB，白交 GC。len/cap 是近似值（并发下可能
 	// 刚判完又满），所以下面仍保留非阻塞 select 兜底。
-	if len(s.slotTx[k]) >= cap(s.slotTx[k]) {
+	if len(s.slotTx[k]) >= cap(s.slotTx[k]) ||
+		overPendingBudget(s.slotPendingBytes[k].Load(), int64(len(batch)), slotPendingBytesMax) {
 		s.tunnel.recordSlotDepth(k, len(s.slotTx[k]))
 		s.tunnel.Drops.SlotQueueFull.Add(1)
 		s.slotQueueDrops[k].Add(1)
@@ -1794,6 +1856,13 @@ var (
 	// recycleRetry 是「太忙、推迟」之后重新检查的间隔。
 	recycleRetry = 10 * time.Minute
 
+	// recycleMaxDeferrals 是最多连续推迟次数（6 次 × 10 分钟 = 最长多活 1 小时）。
+	//
+	// 没有上限时，链路劣化导致吞吐卡顿、或节点持续中等流量（>20MB/分钟，仅为链路峰值
+	// 的六成）时，每次检查都判「忙」而无限推迟，周期重建形同虚设——恰好把最需要换端口
+	// 摆脱烂 ECMP 路径的那批连接永远留在原连接上。超过上限后强制重建（只断约 3 秒）。
+	recycleMaxDeferrals = 6
+
 	// recycleDelay 是定期重建后到重连之间的等待，比 Backoff 的 10 秒起步短得多。
 	//
 	// 主动断开的 TCP 会立刻发 FIN/RST，不存在「对端还在收尾」的情况；3 秒够完成
@@ -1873,18 +1942,22 @@ func (s *clientSession) recycleAt(ctx context.Context) error {
 		case <-time.After(recycleBusyProbe):
 		}
 		busy := s.stats.TxWritten.Load() - tx0 + s.stats.RxBytes.Load() - rx0
-		if busy >= recycleBusyBytes {
+		if busy >= recycleBusyBytes && s.recycleDeferrals < recycleMaxDeferrals {
 			s.recycleDeferrals++
-			// 推迟这条要单独打：它是唯一能解释「为什么本该 12 小时断一次却没断」的线索。
+			// 推迟这条要单独打：它是唯一能解释「为什么本该 48 小时断一次却没断」的线索。
 			// 带推迟次数、本次采样量和 RTT —— 只看次数分不清是「一直有人用」还是
 			// 「链路劣化但流量刚好越线」，后者才需要人工介入。
 			s.log.Info("正在传输数据，推迟自动重建连接",
 				"deferrals", s.recycleDeferrals,
+				"max_deferrals", recycleMaxDeferrals,
 				"sampled_mb", busy/(1<<20),
 				"deferred_for", time.Since(dueAt).Round(time.Second),
 				"rtt_ms", s.stats.RTT().Milliseconds())
 			timer.Reset(recycleRetry)
 			continue
+		}
+		if s.recycleDeferrals >= recycleMaxDeferrals {
+			s.log.Info("推迟自动重建已达上限，强制重建以恢复链路", "deferrals", s.recycleDeferrals)
 		}
 
 		// 到点这里不打日志：返回后 Run 会打出「会话结束 reason=定期重建连接…」，

@@ -208,7 +208,10 @@ func (m *udpMux) confirmPeer(sess *udpSession, from *net.UDPAddr) {
 }
 
 func (m *udpMux) readLoop() {
-	buf := make([]byte, proto.MaxUDPPacket)
+	// 缓冲按 IP 包最大长度 65535 分配：若客户端侧网卡聚合出大于 MTU 的包，用 1600
+	// 缓冲会被 ReadFromUDP 静默截断、GCM 解密失败。与服务端 TUN MTU 不冲突。
+	const udpReadBufSize = 65535
+	buf := make([]byte, udpReadBufSize)
 	for {
 		n, from, err := m.conn.ReadFromUDP(buf)
 		if err != nil {
